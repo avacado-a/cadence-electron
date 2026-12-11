@@ -20,17 +20,33 @@ win:
     - target: nsis
       arch:
         - x64
-        - arm64
     - target: portable
       arch:
         - x64
   artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
 nsis:
+  guid: 9a6d2e4c-7b1f-4c8d-9f31-42c8a71e5b09
   oneClick: false
+  perMachine: false
+  allowElevation: true
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Cadence
   deleteAppDataOnUninstall: false
+  runAfterFinish: true
+  include: build/installer.nsh
 portable:
   artifactName: "${productName}-Portable-${version}-${arch}.${ext}"
+mac:
+  icon: build/icon.png
+  category: public.app-category.music
+  target:
+    - dmg
+    - zip
+linux:
+  icon: build/icon.png
+  category: Audio
+  target:
+    - AppImage
+    - deb

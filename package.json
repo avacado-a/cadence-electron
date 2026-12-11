@@ -12,12 +12,16 @@
     "preview": "vite preview",
     "clean": "node -e \"import('node:fs').then(fs => ['dist','dist-electron','release','server.js'].forEach(d => fs.rmSync(d, {recursive:true, force:true})))\"",
     "lint": "tsc --noEmit",
+    "test": "tsx --test src/utils/cadenceLogic.test.ts",
+    "test:server": "node scripts/smoke-test-server.mjs",
     "icons:generate": "node scripts/generate-icons.mjs",
     "electron:compile": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs",
     "electron:dev": "npm run electron:compile && concurrently -k -n SERVER,ELECTRON -c cyan,magenta \"npm run dev\" \"wait-on http://127.0.0.1:3000/api/health && node scripts/launch-electron.mjs --dev\"",
     "electron:start": "npm run build && npm run electron:compile && node scripts/launch-electron.mjs",
     "pack:win": "npm run build && npm run electron:compile && electron-builder --win --dir --config electron-builder.yml",
-    "dist:win": "npm run build && npm run electron:compile && electron-builder --win --config electron-builder.yml"
+    "dist:win": "npm run build && npm run electron:compile && electron-builder --win --config electron-builder.yml",
+    "dist:mac": "npm run build && npm run electron:compile && electron-builder --mac --config electron-builder.yml",
+    "dist:linux": "npm run build && npm run electron:compile && electron-builder --linux --config electron-builder.yml"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

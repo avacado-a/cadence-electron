@@ -1,0 +1,220 @@
+name: Build, Test & Release Windows App
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag (e.g. v1.0.1). Leave blank to auto-generate."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cadence-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Test & Verify Windows Installer
+    runs-on: windows-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path "package-lock.json") {
+            npm ci
+          } else {
+            npm install
+          }
+
+      - name: Resolve version and release tag
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $baseVersion = $pkg.version
+
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match "^v(\d+\.\d+\.\d+.*)$") {
+            $tag = $env:GITHUB_REF_NAME
+            $appVersion = $Matches[1]
+          } elseif ($env:INPUT_TAG -match "^v(\d+\.\d+\.\d+.*)$") {
+            $tag = $env:INPUT_TAG
+            $appVersion = $Matches[1]
+          } else {
+            $appVersion = "$baseVersion-build.$env:GITHUB_RUN_NUMBER"
+            $tag = "v$appVersion"
+          }
+
+          npm version $appVersion --no-git-tag-version --allow-same-version
+          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "app_version=$appVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release tag: $tag (package version: $appVersion)"
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build production frontend
+        run: npm run build
+
+      - name: Compile Electron main and preload bundles
+        run: npm run electron:compile
+
+      - name: Smoke test embedded desktop API server
+        run: npm run test:server
+
+      - name: Package Windows NSIS Installer & Portable .exe
+        shell: pwsh
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          $parts = $env:GITHUB_REPOSITORY.Split("/")
+          $owner = $parts[0]
+          $repo = $parts[1]
+          npx electron-builder --win --x64 --config electron-builder.yml --publish never `
+            "-c.publish.provider=github" `
+            "-c.publish.owner=$owner" `
+            "-c.publish.repo=$repo"
+          Get-ChildItem release
+
+      - name: Verify NSIS Installer fresh install & direct in-place upgrade
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $guid = "9a6d2e4c-7b1f-4c8d-9f31-42c8a71e5b09"
+          $installReg = "HKCU:\Software\$guid"
+          $uninstallReg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$guid"
+
+          $installer = Get-ChildItem -Path "release" -Filter "Cadence-Setup-*.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "Expected Windows NSIS installer (Cadence-Setup-*.exe) in release/ folder."
+          }
+          Write-Host "Testing installer: $($installer.FullName)"
+
+          # 1. Fresh silent installation
+          $p1 = Start-Process -FilePath $installer.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($p1.ExitCode -ne 0) {
+            throw "Fresh install failed with exit code $($p1.ExitCode)"
+          }
+
+          if (-not (Test-Path $installReg)) {
+            throw "Install registry key not found at $installReg"
+          }
+          $installDir = (Get-ItemProperty -Path $installReg).InstallLocation
+          if (-not $installDir -or -not (Test-Path (Join-Path $installDir "Cadence.exe"))) {
+            throw "Cadence.exe was not found in registered InstallLocation: $installDir"
+          }
+          if (-not (Test-Path $uninstallReg)) {
+            throw "Uninstall registry key not found at $uninstallReg"
+          }
+          $installedVersion = (Get-ItemProperty -Path $uninstallReg).DisplayVersion
+          Write-Host "Fresh install verified at '$installDir' (DisplayVersion: $installedVersion)"
+
+          # 2. Simulate existing user settings/playlists in %APPDATA%\Cadence
+          $userDataDir = Join-Path $env:APPDATA "Cadence"
+          New-Item -ItemType Directory -Path $userDataDir -Force | Out-Null
+          $markerPath = Join-Path $userDataDir "ci-upgrade-preserve.txt"
+          Set-Content -Path $markerPath -Value "cadence-user-data-ok"
+
+          # 3. Run installer a second time to verify detection + direct in-place upgrade
+          $p2 = Start-Process -FilePath $installer.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($p2.ExitCode -ne 0) {
+            throw "In-place upgrade install failed with exit code $($p2.ExitCode)"
+          }
+
+          $upgradedDir = (Get-ItemProperty -Path $installReg).InstallLocation
+          if ($upgradedDir -ne $installDir) {
+            throw "Upgrade changed install location from '$installDir' to '$upgradedDir'"
+          }
+          if (-not (Test-Path (Join-Path $upgradedDir "Cadence.exe"))) {
+            throw "Cadence.exe missing after in-place upgrade at '$upgradedDir'"
+          }
+          if (-not (Test-Path $markerPath) -or ((Get-Content $markerPath -Raw).Trim() -ne "cadence-user-data-ok")) {
+            throw "User data in %APPDATA%\Cadence was not preserved during in-place upgrade"
+          }
+          Write-Host "In-place upgrade detection & user data preservation verified cleanly."
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cadence-windows-release
+          path: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build-and-test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: cadence-windows-release
+          path: release
+
+      - name: Publish release with installer and portable .exe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.build-and-test.outputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -la release
+
+          {
+            printf '## Cadence Desktop (%s)\n\n' "$RELEASE_TAG"
+            cat <<'EOF'
+          All automated build, unit, embedded server, and Windows in-place upgrade installer checks passed.
+
+          ### Downloads
+          - **Windows Installer (`Cadence-Setup-*-x64.exe`)**: Recommended. Automatically detects an existing Cadence installation and updates it directly in-place while preserving your playlists, settings, and account session.
+          - **Windows Portable (`Cadence-Portable-*-x64.exe`)**: Standalone single-file executable requiring no installation.
+          EOF
+          } > release-notes.md
+
+          if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release/* --clobber --repo "$REPO"
+            gh release edit "$RELEASE_TAG" --title "Cadence $RELEASE_TAG" --notes-file release-notes.md --latest --repo "$REPO"
+          else
+            gh release create "$RELEASE_TAG" release/* \
+              --repo "$REPO" \
+              --title "Cadence $RELEASE_TAG" \
+              --notes-file release-notes.md \
+              --latest
+          fi
