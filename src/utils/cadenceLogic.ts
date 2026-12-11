@@ -1,0 +1,435 @@
+import type {
+  Album,
+  Artist,
+  AudioQualityTier,
+  CadenceSettings,
+  DetailRoute,
+  ListeningSession,
+  LyricLine,
+  LyricWord,
+  MoodCategory,
+  NavTab,
+  Playlist,
+  RepeatMode,
+  SearchFilter,
+  SponsorCategory,
+  SponsorSegment,
+  Track,
+} from '../models/cadence';
+
+export interface NavHistoryEntry {
+  tab: NavTab;
+  detail: DetailRoute | null;
+}
+
+export interface NavHistoryState {
+  entries: NavHistoryEntry[];
+  index: number;
+}
+
+export function createInitialNavState(): NavHistoryState {
+  return {
+    entries: [{ tab: 'home', detail: null }],
+    index: 0,
+  };
+}
+
+export function pushNavEntry(
+  state: NavHistoryState,
+  tab: NavTab,
+  detail: DetailRoute | null = null,
+): NavHistoryState {
+  const safeIndex = Math.max(0, Math.min(state.index, state.entries.length - 1));
+  const current = state.entries[safeIndex];
+  const sameDetail =
+    current?.detail === detail ||
+    (current?.detail !== null &&
+      detail !== null &&
+      current.detail.type === detail.type &&
+      current.detail.id === detail.id);
+
+  if (current && current.tab === tab && sameDetail) {
+    return { entries: state.entries, index: safeIndex };
+  }
+
+  const sliced = state.entries.slice(0, safeIndex + 1);
+  const nextEntries = [...sliced, { tab, detail }];
+  return {
+    entries: nextEntries,
+    index: nextEntries.length - 1,
+  };
+}
+
+export function navBack(state: NavHistoryState): NavHistoryState {
+  if (state.index <= 0) return state;
+  return { entries: state.entries, index: state.index - 1 };
+}
+
+export function navForward(state: NavHistoryState): NavHistoryState {
+  if (state.index >= state.entries.length - 1) return state;
+  return { entries: state.entries, index: state.index + 1 };
+}
+
+export const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
+
+export const EQ_FREQUENCY_LABELS = ['32', '64', '125', '250', '500', '1K', '2K', '4K', '8K', '16K'] as const;
+
+export const EQ_PRESETS: Record<string, number[]> = {
+  Flat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  'Bass Boost': [6, 5.5, 4, 2, 0.5, 0, 0, 1, 1.5, 2],
+  Vocal: [-2, -1.5, -0.5, 1.5, 3.5, 4.5, 3.5, 2, 0.5, -1],
+  Electronic: [4.5, 3.5, 1.5, 0, -1, 1, 2.5, 3.5, 4, 3.5],
+  Acoustic: [2, 1.5, 1, 0.5, 1.5, 1.5, 2, 2.5, 2, 1],
+  'Late Night': [3, 2, 0.5, -1, -1.5, -1, 0.5, 1.5, 2, 1.5],
+  Studio: [1, 0.5, 0, -0.5, 0, 0.5, 1, 1.5, 1.5, 1],
+};
+
+export const DEFAULT_SETTINGS: CadenceSettings = {
+  audioQuality: 'MAX',
+  codecPref: 'OPUS',
+  eqEnabled: true,
+  eqPreset: 'Studio',
+  eqBandsDb: [...EQ_PRESETS.Studio],
+  bassBoostStrength: 20,
+  loudnessNormalization: true,
+  crossfadeSeconds: 3,
+  playbackSpeed: 1.0,
+  sponsorBlockEnabled: true,
+  sponsorBlockCategories: ['sponsor', 'intro', 'outro', 'music_offtopic', 'selfpromo'],
+  endlessRadioEnabled: true,
+  showRomanization: true,
+  autoTranslateLyrics: false,
+  lyricsFontScale: 1.0,
+  themeAccentMode: 'dynamic',
+  animatedNowPlayingGradient: true,
+  minimizeToTray: true,
+  globalMediaKeys: true,
+  taskbarControls: true,
+  launchAtLogin: false,
+};
+
+export function formatMs(ms: number): string {
+  const safeMs = Number.isFinite(ms) ? Math.max(0, Math.floor(ms)) : 0;
+  const totalSeconds = Math.floor(safeMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${seconds.toString().padStart(2, '0')}`;
+}
+
+export function formatDurationLong(ms: number): string {
+  const totalMinutes = Math.max(0, Math.round(ms / 60000));
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (hours === 0) return `${mins} min`;
+  return `${hours} hr ${mins} min`;
+}
+
+/**
+ * Port of Cadence's LrcParser.kt supporting standard [mm:ss.xx] lines
+ * and enhanced word-level <mm:ss.xx> karaoke tags.
+ */
+export function parseLrc(rawLrc: string): LyricLine[] {
+  const lines: LyricLine[] = [];
+  const lineRegex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+  const wordRegex = /<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>([^<]*)/g;
+
+  const toMs = (min: string, sec: string, frac?: string): number => {
+    const m = parseInt(min, 10);
+    const s = parseInt(sec, 10);
+    if (!frac) return (m * 60 + s) * 1000;
+    const padded = frac.length === 1 ? frac + '00' : frac.length === 2 ? frac + '0' : frac.slice(0, 3);
+    return (m * 60 + s) * 1000 + parseInt(padded, 10);
+  };
+
+  for (const rawLine of rawLrc.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    const timestamps: number[] = [];
+    let match: RegExpExecArray | null;
+    lineRegex.lastIndex = 0;
+    while ((match = lineRegex.exec(trimmed)) !== null) {
+      timestamps.push(toMs(match[1], match[2], match[3]));
+    }
+    if (timestamps.length === 0) continue;
+
+    const body = trimmed.replace(lineRegex, '').trim();
+    if (!body) continue;
+
+    const parsedWords: LyricWord[] = [];
+    wordRegex.lastIndex = 0;
+    let wMatch: RegExpExecArray | null;
+    while ((wMatch = wordRegex.exec(body)) !== null) {
+      const startMs = toMs(wMatch[1], wMatch[2], wMatch[3]);
+      const text = wMatch[4].trim();
+      if (text) {
+        parsedWords.push({ startMs, endMs: startMs + 450, text });
+      }
+    }
+
+    for (let i = 0; i < parsedWords.length - 1; i++) {
+      parsedWords[i].endMs = parsedWords[i + 1].startMs;
+    }
+
+    const cleanText = parsedWords.length > 0 ? parsedWords.map((w) => w.text).join(' ') : body;
+
+    for (const startMs of timestamps) {
+      lines.push({
+        startMs,
+        text: cleanText,
+        words: parsedWords.length > 0 ? parsedWords.map((w) => ({ ...w })) : undefined,
+      });
+    }
+  }
+
+  lines.sort((a, b) => a.startMs - b.startMs);
+  for (let i = 0; i < lines.length - 1; i++) {
+    lines[i].endMs = lines[i + 1].startMs;
+  }
+  return lines;
+}
+
+export function getActiveLyricIndex(lines: LyricLine[], positionMs: number): number {
+  if (lines.length === 0) return -1;
+  let active = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (positionMs >= lines[i].startMs) {
+      active = i;
+    } else {
+      break;
+    }
+  }
+  return active;
+}
+
+export function getActiveWordIndex(line: LyricLine | undefined, positionMs: number): number {
+  if (!line?.words || line.words.length === 0) return -1;
+  let active = -1;
+  for (let i = 0; i < line.words.length; i++) {
+    if (positionMs >= line.words[i].startMs) {
+      active = i;
+    } else {
+      break;
+    }
+  }
+  return active;
+}
+
+export function findActiveSponsorSegment(
+  segments: SponsorSegment[] | undefined,
+  positionMs: number,
+  enabledCategories: SponsorCategory[],
+): SponsorSegment | null {
+  if (!segments || segments.length === 0 || enabledCategories.length === 0) return null;
+  const allowed = new Set(enabledCategories);
+  for (const seg of segments) {
+    if (!allowed.has(seg.category)) continue;
+    if (positionMs >= seg.startMs && positionMs < seg.endMs - 300) {
+      return seg;
+    }
+  }
+  return null;
+}
+
+export interface SearchResultBundle {
+  tracks: Track[];
+  albums: Album[];
+  artists: Artist[];
+  playlists: Playlist[];
+}
+
+export function searchCatalog(
+  query: string,
+  filter: SearchFilter,
+  tracks: Track[],
+  albums: Album[],
+  artists: Artist[],
+  playlists: Playlist[],
+): SearchResultBundle {
+  const q = query.trim().toLowerCase();
+  if (!q) {
+    return { tracks: [], albums: [], artists: [], playlists: [] };
+  }
+
+  const matchedTracks =
+    filter === 'all' || filter === 'songs'
+      ? tracks.filter(
+          (t) =>
+            t.title.toLowerCase().includes(q) ||
+            t.artist.toLowerCase().includes(q) ||
+            t.album.toLowerCase().includes(q) ||
+            t.moods.some((m) => m.toLowerCase().includes(q)),
+        )
+      : [];
+
+  const matchedAlbums =
+    filter === 'all' || filter === 'albums'
+      ? albums.filter(
+          (a) =>
+            a.title.toLowerCase().includes(q) ||
+            a.artist.toLowerCase().includes(q) ||
+            a.genre.toLowerCase().includes(q),
+        )
+      : [];
+
+  const matchedArtists =
+    filter === 'all' || filter === 'artists'
+      ? artists.filter(
+          (a) => a.name.toLowerCase().includes(q) || a.genre.toLowerCase().includes(q),
+        )
+      : [];
+
+  const matchedPlaylists =
+    filter === 'all' || filter === 'playlists'
+      ? playlists.filter(
+          (p) => p.title.toLowerCase().includes(q) || p.subtitle.toLowerCase().includes(q),
+        )
+      : [];
+
+  return {
+    tracks: matchedTracks,
+    albums: matchedAlbums,
+    artists: matchedArtists,
+    playlists: matchedPlaylists,
+  };
+}
+
+export function filterTracksByMood(tracks: Track[], mood: MoodCategory): Track[] {
+  if (mood === 'All') return tracks;
+  return tracks.filter((track) => track.moods.includes(mood));
+}
+
+export function reorderQueue<T>(items: T[], fromIndex: number, toIndex: number): T[] {
+  if (
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= items.length ||
+    toIndex >= items.length ||
+    fromIndex === toIndex
+  ) {
+    return items;
+  }
+  const next = [...items];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}
+
+export function getNextTrackIndex(
+  currentIndex: number,
+  queueLength: number,
+  repeatMode: RepeatMode,
+  shuffle: boolean,
+  rng: () => number = Math.random,
+): number {
+  if (queueLength <= 0) return -1;
+  if (repeatMode === 'one') return Math.max(0, currentIndex);
+  if (shuffle && queueLength > 1) {
+    let candidate = Math.floor(rng() * queueLength);
+    if (candidate === currentIndex) {
+      candidate = (currentIndex + 1) % queueLength;
+    }
+    return candidate;
+  }
+  if (currentIndex + 1 < queueLength) return currentIndex + 1;
+  return repeatMode === 'all' ? 0 : -1;
+}
+
+export function estimateBitrateKbps(tier: AudioQualityTier): number {
+  switch (tier) {
+    case 'MAX':
+      return 256;
+    case 'HIGH':
+      return 160;
+    case 'MEDIUM':
+      return 96;
+    case 'LOW':
+      return 64;
+    case 'AUTO':
+    default:
+      return 192;
+  }
+}
+
+export interface ComputedStats {
+  totalMs: number;
+  totalTracksPlayed: number;
+  estimatedDataMb: number;
+  topArtists: { artistId: string; name: string; totalMs: number; playCount: number }[];
+  topTracks: { trackId: string; title: string; artist: string; artworkUrl: string; playCount: number; totalMs: number }[];
+  hourlyDistribution: number[]; // 24 buckets in minutes
+  peakHour: number;
+}
+
+export function computeListeningStats(
+  sessions: ListeningSession[],
+  tracks: Track[],
+): ComputedStats {
+  const trackMap = new Map(tracks.map((t) => [t.id, t]));
+  let totalMs = 0;
+  let estimatedBytes = 0;
+  const artistMap = new Map<string, { artistId: string; name: string; totalMs: number; playCount: number }>();
+  const trackStatsMap = new Map<
+    string,
+    { trackId: string; title: string; artist: string; artworkUrl: string; playCount: number; totalMs: number }
+  >();
+  const hourlyMs = new Array<number>(24).fill(0);
+
+  for (const s of sessions) {
+    totalMs += s.durationMs;
+    const kbps = estimateBitrateKbps(s.qualityTier);
+    estimatedBytes += (s.durationMs / 1000) * ((kbps * 1000) / 8);
+
+    const hour = Math.max(0, Math.min(23, Math.floor(s.hourOfDay)));
+    hourlyMs[hour] += s.durationMs;
+
+    const track = trackMap.get(s.trackId);
+    if (track) {
+      const existingArtist = artistMap.get(track.artistId);
+      if (existingArtist) {
+        existingArtist.totalMs += s.durationMs;
+        existingArtist.playCount += 1;
+      } else {
+        artistMap.set(track.artistId, {
+          artistId: track.artistId,
+          name: track.artist,
+          totalMs: s.durationMs,
+          playCount: 1,
+        });
+      }
+
+      const existingTrack = trackStatsMap.get(track.id);
+      if (existingTrack) {
+        existingTrack.totalMs += s.durationMs;
+        existingTrack.playCount += 1;
+      } else {
+        trackStatsMap.set(track.id, {
+          trackId: track.id,
+          title: track.title,
+          artist: track.artist,
+          artworkUrl: track.artworkUrl,
+          playCount: 1,
+          totalMs: s.durationMs,
+        });
+      }
+    }
+  }
+
+  const hourlyDistribution = hourlyMs.map((ms) => Math.round(ms / 60000));
+  let peakHour = 0;
+  for (let i = 1; i < hourlyDistribution.length; i++) {
+    if (hourlyDistribution[i] > hourlyDistribution[peakHour]) {
+      peakHour = i;
+    }
+  }
+
+  return {
+    totalMs,
+    totalTracksPlayed: sessions.length,
+    estimatedDataMb: Math.round((estimatedBytes / (1024 * 1024)) * 10) / 10,
+    topArtists: Array.from(artistMap.values()).sort((a, b) => b.totalMs - a.totalMs).slice(0, 6),
+    topTracks: Array.from(trackStatsMap.values()).sort((a, b) => b.playCount - a.playCount).slice(0, 6),
+    hourlyDistribution,
+    peakHour,
+  };
+}

@@ -1,0 +1,49 @@
+{
+  "name": "cadence-windows",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Cadence music player for Windows desktop built with React and Electron",
+  "type": "module",
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "start": "node --import tsx server.ts --prod",
+    "build": "vite build",
+    "preview": "vite preview",
+    "clean": "node -e \"import('node:fs').then(fs => ['dist','dist-electron','release','server.js'].forEach(d => fs.rmSync(d, {recursive:true, force:true})))\"",
+    "lint": "tsc --noEmit",
+    "icons:generate": "node scripts/generate-icons.mjs",
+    "electron:compile": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs",
+    "electron:dev": "npm run electron:compile && concurrently -k -n SERVER,ELECTRON -c cyan,magenta \"npm run dev\" \"wait-on http://127.0.0.1:3000/api/health && node scripts/launch-electron.mjs --dev\"",
+    "electron:start": "npm run build && npm run electron:compile && node scripts/launch-electron.mjs",
+    "pack:win": "npm run build && npm run electron:compile && electron-builder --win --dir --config electron-builder.yml",
+    "dist:win": "npm run build && npm run electron:compile && electron-builder --win --config electron-builder.yml"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "@tailwindcss/vite": "^4.3.3",
+    "@vitejs/plugin-react": "^6.1.1",
+    "lucide-react": "^0.546.0",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "vite": "^8.3.0",
+    "express": "^4.21.2",
+    "dotenv": "^17.2.3",
+    "motion": "^12.23.24"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.4.21",
+    "concurrently": "^10.1.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.25.0",
+    "tailwindcss": "^4.3.3",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2",
+    "wait-on": "^9.5.1"
+  }
+}

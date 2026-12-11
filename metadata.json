@@ -1,0 +1,6 @@
+{
+  "name": "Cadence for Windows",
+  "description": "Windows desktop music player built with React and Electron featuring a 10-band Web Audio equalizer, live Pulse Halo visualizer, Kinetic Stage lyrics, SponsorBlock, and Cadence Connect.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

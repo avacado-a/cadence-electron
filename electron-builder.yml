@@ -1,0 +1,36 @@
+appId: com.cadence.desktop
+productName: Cadence
+copyright: Copyright © 2026 Cadence Desktop
+asar: true
+directories:
+  buildResources: build
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - build/icon.png
+  - build/icon.ico
+  - package.json
+  - "!node_modules/**/*"
+extraMetadata:
+  main: dist-electron/main.cjs
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+        - arm64
+    - target: portable
+      arch:
+        - x64
+  artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Cadence
+  deleteAppDataOnUninstall: false
+portable:
+  artifactName: "${productName}-Portable-${version}-${arch}.${ext}"
