@@ -49,6 +49,7 @@ jobs:
           } else {
             npm install
           }
+          npm install -D vite@latest esbuild@latest
 
       - name: Resolve version and release tag
         id: meta
