@@ -655,10 +655,41 @@ export async function fetchYtmSearch(
   const body: JsonDict = { query };
   const filterParam = SEARCH_FILTER_PARAMS[filter];
   if (filterParam) body.params = filterParam;
-  const root = await postInnerTube('search', body, auth);
+  const [root, songsRoot] = await Promise.all([
+    postInnerTube('search', body, auth),
+    filter === 'all'
+      ? postInnerTube('search', { query, params: SEARCH_FILTER_PARAMS.songs }, auth).catch(() => null)
+      : Promise.resolve(null),
+  ]);
   if (!root) return { sections: [], tracks: [], albums: [], artists: [], playlists: [] };
 
   const sections = parseSections(root);
+
+  // Upstream Cadence v3 Combined All Search: merge extra song matches into Songs shelf right after Top Result
+  if (songsRoot) {
+    const songSections = parseSections(songsRoot);
+    const extraSongs = songSections
+      .flatMap((s) => s.items)
+      .filter((item) => item.kind === 'song' && Boolean(item.track));
+    if (extraSongs.length > 0) {
+      const existingIdx = sections.findIndex((s) => s.title.toLowerCase() === 'songs');
+      if (existingIdx >= 0) {
+        const merged = [...sections[existingIdx].items];
+        const existingIds = new Set(merged.map((i) => i.id));
+        for (const song of extraSongs) {
+          if (!existingIds.has(song.id)) {
+            existingIds.add(song.id);
+            merged.push(song);
+          }
+        }
+        sections[existingIdx] = { title: sections[existingIdx].title, items: merged };
+      } else {
+        const insertIdx = sections[0]?.title === 'Top Result' ? 1 : 0;
+        sections.splice(insertIdx, 0, { title: 'Songs', items: extraSongs });
+      }
+    }
+  }
+
   const tracks: Track[] = [];
   const albums: Album[] = [];
   const artists: Artist[] = [];

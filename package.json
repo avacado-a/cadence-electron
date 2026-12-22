@@ -1,8 +1,8 @@
 {
   "name": "cadence-windows",
   "private": true,
-  "version": "1.0.0",
-  "description": "Cadence music player for Windows desktop built with React and Electron",
+  "version": "1.0.14",
+  "description": "Cadence music player for Windows desktop built with React and Electron (synced with upstream 1.0.0v14)",
   "type": "module",
   "main": "dist-electron/main.cjs",
   "scripts": {

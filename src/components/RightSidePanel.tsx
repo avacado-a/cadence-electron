@@ -4,6 +4,7 @@ import {
   Languages,
   Loader2,
   Maximize2,
+  Music,
   Play,
   Plus,
   Sparkles,
@@ -212,6 +213,41 @@ export function RightSidePanel({
               )}
             </div>
 
+            {onToggleVideoPreview && !currentTrack.localFileUrl && (
+              <div
+                role="group"
+                aria-label="Playback Surface Mode"
+                className="mt-3 mb-1 inline-flex items-center p-0.5 rounded-full bg-white/[0.08] border border-white/[0.08]"
+              >
+                <button
+                  type="button"
+                  onClick={() => showVideoPreview && onToggleVideoPreview()}
+                  aria-pressed={!showVideoPreview}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs font-semibold transition-colors ${
+                    !showVideoPreview
+                      ? 'bg-white text-black'
+                      : 'text-white/70 hover:text-white'
+                  }`}
+                >
+                  <Music className="w-3 h-3" />
+                  <span>Song</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => !showVideoPreview && onToggleVideoPreview()}
+                  aria-pressed={showVideoPreview}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs font-semibold transition-colors ${
+                    showVideoPreview
+                      ? 'bg-white text-black'
+                      : 'text-white/70 hover:text-white'
+                  }`}
+                >
+                  <Video className="w-3 h-3" />
+                  <span>Video</span>
+                </button>
+              </div>
+            )}
+
             <div className="mt-4 w-full flex flex-col gap-2">
               <button
                 type="button"
@@ -221,20 +257,6 @@ export function RightSidePanel({
                 <Sparkles className="w-3.5 h-3.5" style={{ color: activeAccent }} />
                 <span>Open Fullscreen Kinetic Stage</span>
               </button>
-              {onToggleVideoPreview && !currentTrack.localFileUrl && (
-                <button
-                  type="button"
-                  onClick={onToggleVideoPreview}
-                  className={`w-full py-2 px-4 rounded-lg text-xs font-semibold flex items-center justify-center gap-2 transition-colors ${
-                    showVideoPreview
-                      ? 'bg-[#8C7AFF]/25 text-white border border-[#8C7AFF]/40'
-                      : 'bg-white/[0.06] hover:bg-white/12 text-white/80'
-                  }`}
-                >
-                  <Video className="w-3.5 h-3.5" />
-                  <span>{showVideoPreview ? 'Hide Music Video Player' : 'Show Music Video Player'}</span>
-                </button>
-              )}
             </div>
           </div>
         ) : activeTab === 'upNext' ? (

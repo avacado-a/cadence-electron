@@ -462,6 +462,43 @@ export function SettingsView({
           description="Render album-tinted gradient atmosphere behind the right panel"
           onChange={(v) => onUpdateSettings({ animatedNowPlayingGradient: v })}
         />
+        <ToggleSwitch
+          id="edge-lighting-toggle"
+          checked={settings.ambientEdgeLightingEnabled}
+          label="Ambient Screen Edge-Lighting"
+          description="Project a soft album-tinted breathing glow along the edges of the Cadence window"
+          onChange={(v) => onUpdateSettings({ ambientEdgeLightingEnabled: v })}
+        />
+        <ToggleSwitch
+          id="stage-clock-toggle"
+          checked={settings.stageShowLockScreenClock}
+          label="Stage Lock-Screen Clock Overlay"
+          description="Display a sleek date and clock overlay inside Kinetic Stage (preview only; Windows owns the OS lock screen)"
+          onChange={(v) => onUpdateSettings({ stageShowLockScreenClock: v })}
+        />
+        <ToggleSwitch
+          id="wallpaper-mode-toggle"
+          checked={settings.desktopWallpaperEnabled}
+          label="Live Wallpaper Backdrop Mode"
+          description="Apply dimmed ambient wallpaper styling inside fullscreen Kinetic Stage mode"
+          onChange={(v) => onUpdateSettings({ desktopWallpaperEnabled: v })}
+        />
+        <div className="pt-3 space-y-1.5">
+          <label htmlFor="connect-relay-input" className="block text-xs font-medium text-white/75">
+            Cadence Connect Relay URL (Cross-Platform)
+          </label>
+          <input
+            id="connect-relay-input"
+            type="text"
+            value={settings.connectRelayUrl}
+            onChange={(e) => onUpdateSettings({ connectRelayUrl: e.target.value })}
+            placeholder="wss://cadence-connect.sidhparikh.workers.dev"
+            className="w-full px-3 py-2 rounded-lg bg-[#1B1B22] border border-white/12 text-xs font-mono text-white placeholder:text-white/40 focus:border-[#8C7AFF] focus:outline-none"
+          />
+          <p className="text-[11px] text-white/45">
+            Synced with Cadence macOS &amp; Android v1.0.0v14
+          </p>
+        </div>
       </section>
 
       {/* 5. Windows Desktop & Electron Shell */}

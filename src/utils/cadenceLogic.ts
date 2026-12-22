@@ -84,6 +84,31 @@ export const EQ_PRESETS: Record<string, number[]> = {
   Studio: [1, 0.5, 0, -0.5, 0, 0.5, 1, 1.5, 1.5, 1],
 };
 
+export const CADENCE_VERSION = '1.0.0v14';
+
+export const STAGE_SCENES = [
+  'Aurora',
+  'Ember',
+  'Ocean',
+  'Midnight',
+  'Monolith',
+  'Neon',
+] as const;
+
+export const STAGE_LYRICS_STYLES = [
+  { id: 'KINETIC_WORD', label: 'Kinetic 3-Word' },
+  { id: 'KARAOKE_LINE', label: 'Full Line Karaoke' },
+  { id: 'MINIMALIST', label: 'Minimal Center' },
+  { id: 'HIDDEN', label: 'Visualizer Only' },
+] as const;
+
+export const STAGE_FONT_DESIGNS = [
+  { id: 'ROUNDED', label: 'Rounded' },
+  { id: 'SANS', label: 'Modern Sans' },
+  { id: 'SERIF', label: 'Editorial Serif' },
+  { id: 'MONOSPACED', label: 'Monospace' },
+] as const;
+
 export const DEFAULT_SETTINGS: CadenceSettings = {
   audioQuality: 'MAX',
   codecPref: 'OPUS',
@@ -102,11 +127,84 @@ export const DEFAULT_SETTINGS: CadenceSettings = {
   lyricsFontScale: 1.0,
   themeAccentMode: 'dynamic',
   animatedNowPlayingGradient: true,
+  desktopWallpaperEnabled: false,
+  desktopWallpaperDim: 0.25,
+  desktopWallpaperShowLyrics: true,
+  stageSceneStyle: 'Aurora',
+  stageAutoCycle: true,
+  stageCycleSeconds: 14,
+  stageLyricsStyle: 'KINETIC_WORD',
+  stageLyricsScale: 1.0,
+  stageFontDesign: 'ROUNDED',
+  stageShowAlbumArtBackdrop: true,
+  stageBeatIntensity: 1.0,
+  stageShowTrackWatermark: true,
+  stagePulseOverlayEnabled: true,
+  stageShowLockScreenClock: false,
+  ambientEdgeLightingEnabled: false,
+  ambientEdgeLightingIntensity: 0.85,
+  connectRelayUrl: 'wss://cadence-connect.sidhparikh.workers.dev',
   minimizeToTray: true,
   globalMediaKeys: true,
   taskbarControls: true,
   launchAtLogin: false,
 };
+
+export function sanitizeSavedPlaybackState(raw: unknown): {
+  queue: Track[];
+  queueIndex: number;
+  positionMs: number;
+  durationMs: number;
+  repeatMode: RepeatMode;
+  shuffle: boolean;
+  volume: number;
+} | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.queue) || obj.queue.length === 0) return null;
+  const validQueue = obj.queue.filter(
+    (item): item is Track =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      typeof (item as Track).id === 'string' &&
+      (item as Track).id.length > 0 &&
+      typeof (item as Track).title === 'string' &&
+      !(item as Track).isLocal,
+  );
+  if (validQueue.length === 0) return null;
+
+  const rawIndex = typeof obj.queueIndex === 'number' && Number.isFinite(obj.queueIndex) ? Math.floor(obj.queueIndex) : 0;
+  const queueIndex = Math.max(0, Math.min(rawIndex, validQueue.length - 1));
+  const trackDur = Math.max(0, validQueue[queueIndex]?.durationMs || 0);
+  const rawDuration = typeof obj.durationMs === 'number' && Number.isFinite(obj.durationMs) ? Math.max(0, obj.durationMs) : trackDur;
+  const durationMs = rawDuration || trackDur;
+  const rawPos = typeof obj.positionMs === 'number' && Number.isFinite(obj.positionMs) ? Math.max(0, obj.positionMs) : 0;
+  const positionMs = durationMs > 0 ? Math.min(rawPos, durationMs) : rawPos;
+  const repeatMode: RepeatMode =
+    obj.repeatMode === 'off' || obj.repeatMode === 'one' || obj.repeatMode === 'all'
+      ? obj.repeatMode
+      : 'all';
+  const shuffle = Boolean(obj.shuffle);
+  const rawVol = typeof obj.volume === 'number' && Number.isFinite(obj.volume) ? obj.volume : 0.82;
+  const volume = Math.max(0, Math.min(1, rawVol));
+
+  return {
+    queue: validQueue.slice(0, 80),
+    queueIndex,
+    positionMs,
+    durationMs,
+    repeatMode,
+    shuffle,
+    volume,
+  };
+}
+
+export function getNextStageScene(
+  current: (typeof STAGE_SCENES)[number],
+): (typeof STAGE_SCENES)[number] {
+  const idx = STAGE_SCENES.indexOf(current);
+  return STAGE_SCENES[(idx + 1) % STAGE_SCENES.length];
+}
 
 export function formatMs(ms: number): string {
   const safeMs = Number.isFinite(ms) ? Math.max(0, Math.floor(ms)) : 0;

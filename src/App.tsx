@@ -17,6 +17,7 @@ import {
   type LiveSearchResponse,
 } from './api/cadenceApi';
 import { CadenceWebAudioEngine } from './audio/cadenceAudioEngine';
+import { AmbientEdgeLighting } from './components/AmbientEdgeLighting';
 import { BottomPlayerBar } from './components/BottomPlayerBar';
 import { CadenceIntroOverlay } from './components/CadenceIntroOverlay';
 import { ConnectModal, CreatePlaylistModal } from './components/ConnectModal';
@@ -56,6 +57,7 @@ import {
   navForward,
   pushNavEntry,
   reorderQueue,
+  sanitizeSavedPlaybackState,
   type NavHistoryState,
 } from './utils/cadenceLogic';
 
@@ -64,6 +66,7 @@ const STORAGE_LIKED_KEY = 'cadence_win_liked_v2';
 const STORAGE_PLAYLISTS_KEY = 'cadence_win_playlists_v2';
 const STORAGE_SESSIONS_KEY = 'cadence_win_sessions_v2';
 const STORAGE_TRACK_CACHE_KEY = 'cadence_win_track_cache_v2';
+const STORAGE_PLAYBACK_STATE_KEY = 'cadence_win_playback_state_v1';
 
 const EMPTY_SEARCH: LiveSearchResponse = {
   sections: [],
@@ -163,15 +166,24 @@ export default function App() {
   const [navState, setNavState] = useState<NavHistoryState>(() => createInitialNavState());
   const currentEntry = navState.entries[navState.index] ?? { tab: 'home', detail: null };
 
+  // Restore persisted last playing track, queue, position, and volume (upstream Cadence v3)
+  const restoredPlaybackRef = useRef<ReturnType<typeof sanitizeSavedPlaybackState> | undefined>(undefined);
+  if (restoredPlaybackRef.current === undefined) {
+    restoredPlaybackRef.current = sanitizeSavedPlaybackState(
+      loadJson<unknown>(STORAGE_PLAYBACK_STATE_KEY, null),
+    );
+  }
+  const initialPlayback = restoredPlaybackRef.current;
+
   // Playback state
-  const [queue, setQueue] = useState<Track[]>([]);
-  const [currentQueueIndex, setCurrentQueueIndex] = useState<number>(0);
+  const [queue, setQueue] = useState<Track[]>(() => initialPlayback?.queue ?? []);
+  const [currentQueueIndex, setCurrentQueueIndex] = useState<number>(() => initialPlayback?.queueIndex ?? 0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [positionMs, setPositionMs] = useState<number>(0);
-  const [durationMs, setDurationMs] = useState<number>(0);
-  const [volume, setVolume] = useState<number>(0.82);
-  const [shuffle, setShuffle] = useState<boolean>(false);
-  const [repeatMode, setRepeatMode] = useState<RepeatMode>('all');
+  const [positionMs, setPositionMs] = useState<number>(() => initialPlayback?.positionMs ?? 0);
+  const [durationMs, setDurationMs] = useState<number>(() => initialPlayback?.durationMs ?? 0);
+  const [volume, setVolume] = useState<number>(() => initialPlayback?.volume ?? 0.82);
+  const [shuffle, setShuffle] = useState<boolean>(() => initialPlayback?.shuffle ?? false);
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>(() => initialPlayback?.repeatMode ?? 'all');
 
   // Live Lyrics & SponsorBlock caches keyed by track ID
   const [lyricsByTrackId, setLyricsByTrackId] = useState<
@@ -299,6 +311,37 @@ export default function App() {
     window.localStorage.setItem(STORAGE_TRACK_CACHE_KEY, JSON.stringify(knownTracks.slice(-120)));
   }, [knownTracks]);
 
+  // Persist last playing track, queue, position, and controls (throttled on position changes)
+  const lastPlaybackSaveRef = useRef<number>(0);
+  useEffect(() => {
+    const persistableQueue = queue.filter((t) => !t.isLocal).slice(0, 80);
+    if (persistableQueue.length === 0) return;
+    const nowMs = Date.now();
+    if (nowMs - lastPlaybackSaveRef.current < 1500 && isPlaying) return;
+    lastPlaybackSaveRef.current = nowMs;
+    try {
+      const currentTrackId = queue[currentQueueIndex]?.id;
+      const safeIdx = Math.max(
+        0,
+        persistableQueue.findIndex((t) => t.id === currentTrackId),
+      );
+      window.localStorage.setItem(
+        STORAGE_PLAYBACK_STATE_KEY,
+        JSON.stringify({
+          queue: persistableQueue.map((t) => ({ ...t, lyrics: [] })),
+          queueIndex: safeIdx,
+          positionMs,
+          durationMs,
+          repeatMode,
+          shuffle,
+          volume,
+        }),
+      );
+    } catch {
+      // Ignore quota errors
+    }
+  }, [queue, currentQueueIndex, positionMs, durationMs, repeatMode, shuffle, volume, isPlaying]);
+
   // Atomic navigation helpers
   const navigateTo = useCallback((tab: NavTab, detail: DetailRoute | null = null) => {
     setNavState((prev) => pushNavEntry(prev, tab, detail));
@@ -405,10 +448,20 @@ export default function App() {
     }
   }, []);
 
-  // Initial mount: initialize YouTube IFrame Player API & load live YouTube Music Home
+  // Initial mount: initialize YouTube IFrame Player API, restore last track if saved, & load live YouTube Music Home
   useEffect(() => {
     engine.initYouTubePlayer('cadence-yt-player-host');
-    engine.setVolume(0.82);
+    const saved = restoredPlaybackRef.current;
+    engine.setVolume(saved?.volume ?? 0.82);
+    if (saved && saved.queue[saved.queueIndex]) {
+      seededInitialTrackRef.current = true;
+      engine.loadTrack(
+        saved.queue[saved.queueIndex],
+        false,
+        settings,
+        Math.max(0, saved.positionMs / 1000),
+      );
+    }
     void loadHomeFeed(null);
     return () => {
       engine.destroy();
@@ -500,25 +553,56 @@ export default function App() {
     };
   }, [rawCurrentTrack, lyricsByTrackId, sponsorByTrackId, rememberTracks]);
 
-  // BroadcastChannel multi-tab Cadence Connect sync
+  // BroadcastChannel multi-tab Cadence Connect sync (upstream v6: queue handoff + remote commands)
   const broadcastRef = useRef<BroadcastChannel | null>(null);
+  const remoteCommandHandlersRef = useRef<{
+    togglePlay: () => void;
+    next: () => void;
+    previous: () => void;
+  }>({ togglePlay: () => {}, next: () => {}, previous: () => {} });
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return;
     const ch = new BroadcastChannel('cadence-connect-v1');
     broadcastRef.current = ch;
     ch.onmessage = (event) => {
-      const msg = event.data as { type?: string; deviceId?: string };
+      const msg = event.data as {
+        type?: string;
+        deviceId?: string;
+        command?: 'toggle-play' | 'next' | 'previous';
+        queue?: Track[];
+        queueIndex?: number;
+        positionMs?: number;
+      };
       if (msg.type === 'target-changed' && msg.deviceId) {
         setDevices((prev) =>
           prev.map((d) => ({ ...d, isActiveTarget: d.deviceId === msg.deviceId })),
         );
+      } else if (msg.type === 'send-queue' && Array.isArray(msg.queue) && msg.queue.length > 0) {
+        const safeIdx = Math.max(0, Math.min(msg.queueIndex ?? 0, msg.queue.length - 1));
+        const target = msg.queue[safeIdx];
+        if (target) {
+          setQueue(msg.queue);
+          setCurrentQueueIndex(safeIdx);
+          setPositionMs(msg.positionMs ?? 0);
+          setDurationMs(target.durationMs);
+          engine.loadTrack(target, false, settings, (msg.positionMs ?? 0) / 1000);
+          showToast(`Received queue handoff: "${target.title}"`);
+        }
+      } else if (msg.type === 'remote-command' && msg.command) {
+        if (msg.command === 'toggle-play') {
+          remoteCommandHandlersRef.current.togglePlay();
+        } else if (msg.command === 'next') {
+          remoteCommandHandlersRef.current.next();
+        } else if (msg.command === 'previous') {
+          remoteCommandHandlersRef.current.previous();
+        }
       }
     };
     return () => {
       ch.close();
       broadcastRef.current = null;
     };
-  }, []);
+  }, [engine, settings, showToast]);
 
   const recordSession = useCallback(
     (track: Track) => {
@@ -631,13 +715,19 @@ export default function App() {
     startTrackAtIndex(queue, prevIdx, true);
   }, [currentTrack, positionMs, engine, currentQueueIndex, queue, startTrackAtIndex]);
 
-  // Wire YouTube IFrame Player state callbacks into React state
+  // Wire YouTube IFrame Player state & resilience callbacks into React state
   useEffect(() => {
+    remoteCommandHandlersRef.current = {
+      togglePlay: handleTogglePlay,
+      next: handleNext,
+      previous: handlePrevious,
+    };
     engine.setCallbacks({
       onPlaybackStateChange: (playing) => setIsPlaying(playing),
       onTrackEnded: () => handleNext(),
+      onPlaybackError: (message) => showToast(message),
     });
-  }, [engine, handleNext]);
+  }, [engine, handleTogglePlay, handleNext, handlePrevious, showToast]);
 
   const handleSeek = useCallback(
     (ms: number) => {
@@ -923,6 +1013,36 @@ export default function App() {
     [devices, showToast],
   );
 
+  const handleSendQueueToDevice = useCallback(
+    (deviceId: string) => {
+      const picked = devices.find((d) => d.deviceId === deviceId);
+      const transferQueue = queue.filter((t) => !t.isLocal).slice(0, 50);
+      if (transferQueue.length === 0) return;
+      broadcastRef.current?.postMessage({
+        type: 'send-queue',
+        deviceId,
+        queue: transferQueue,
+        queueIndex: Math.min(currentQueueIndex, transferQueue.length - 1),
+        positionMs,
+      });
+      setDevices((prev) =>
+        prev.map((d) => ({ ...d, isActiveTarget: d.deviceId === deviceId })),
+      );
+      showToast(`Sent ${transferQueue.length}-track queue to ${picked?.deviceName || 'target device'}`);
+    },
+    [devices, queue, currentQueueIndex, positionMs, showToast],
+  );
+
+  const handleSendRemoteCommand = useCallback(
+    (command: 'toggle-play' | 'next' | 'previous') => {
+      broadcastRef.current?.postMessage({ type: 'remote-command', command });
+      if (command === 'toggle-play') handleTogglePlay();
+      else if (command === 'next') handleNext();
+      else if (command === 'previous') handlePrevious();
+    },
+    [handleTogglePlay, handleNext, handlePrevious],
+  );
+
   const handleCreatePlaylist = useCallback(
     (title: string, subtitle: string) => {
       const created: Playlist = {
@@ -972,12 +1092,12 @@ export default function App() {
         aria-hidden="true"
       />
 
-      {/* Persistent YouTube Music IFrame Audio/Video Engine Host (never display:none) */}
+      {/* Persistent YouTube Music IFrame Audio/Video Engine Host (kept on-screen per upstream v14 so playback is never throttled) */}
       <div
         className={
           showVideoPreview
-            ? 'fixed bottom-[94px] right-4 z-40 w-[320px] aspect-video rounded-xl overflow-hidden bg-black border border-white/15 shadow-2xl'
-            : 'fixed bottom-0 left-0 w-[2px] h-[2px] opacity-0 pointer-events-none overflow-hidden'
+            ? 'fixed bottom-[94px] right-4 z-40 w-[340px] aspect-video rounded-xl overflow-hidden bg-black border border-white/15 shadow-2xl'
+            : 'fixed bottom-0 right-0 w-[12px] h-[12px] opacity-[0.01] pointer-events-none overflow-hidden'
         }
       >
         {showVideoPreview && (
@@ -992,6 +1112,15 @@ export default function App() {
         )}
         <div id="cadence-yt-player-host" className="w-full h-full" />
       </div>
+
+      {/* Upstream v4 Ambient Screen Edge-Lighting viewport halo */}
+      <AmbientEdgeLighting
+        enabled={settings.ambientEdgeLightingEnabled}
+        isPlaying={isPlaying}
+        intensity={settings.ambientEdgeLightingIntensity}
+        primaryColor={activeAccent}
+        secondaryColor={currentTrack?.secondaryAccent || '#87EDFF'}
+      />
 
       {/* Custom Windows 11 Electron TitleBar */}
       <TitleBar
@@ -1250,7 +1379,11 @@ export default function App() {
       {showConnectModal && (
         <ConnectModal
           devices={devices}
+          relayUrl={settings.connectRelayUrl}
+          queueCount={queue.filter((t) => !t.isLocal).length}
           onSelectDevice={handleSelectConnectDevice}
+          onSendQueue={handleSendQueueToDevice}
+          onSendRemoteCommand={handleSendRemoteCommand}
           onClose={() => setShowConnectModal(false)}
         />
       )}

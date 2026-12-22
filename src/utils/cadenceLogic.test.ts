@@ -8,13 +8,16 @@ import {
   formatMs,
   getActiveLyricIndex,
   getActiveWordIndex,
+  getNextStageScene,
   getNextTrackIndex,
   navBack,
   navForward,
   parseLrc,
   pushNavEntry,
   reorderQueue,
+  sanitizeSavedPlaybackState,
   searchCatalog,
+  STAGE_SCENES,
 } from './cadenceLogic';
 import { computeSapisidHash, extractSapisid } from '../../server/ytmService';
 import { ALBUMS, ARTISTS, INITIAL_PLAYLISTS, INITIAL_SESSIONS, TRACKS } from '../data/catalog';
@@ -150,4 +153,31 @@ test('extractSapisid and computeSapisidHash parse YouTube Music cookies accurate
   const header = computeSapisidHash(sapisid!, 'https://music.youtube.com');
   assert.match(header, /^SAPISIDHASH \d+_[a-f0-9]{40}$/);
   assert.equal(extractSapisid('PREF=tz=UTC'), '');
+});
+
+test('sanitizeSavedPlaybackState validates restored queue, clamps bounds, and drops local blob tracks', () => {
+  assert.equal(sanitizeSavedPlaybackState(null), null);
+  assert.equal(sanitizeSavedPlaybackState({ queue: [] }), null);
+
+  const restored = sanitizeSavedPlaybackState({
+    queue: [TRACKS[0], { ...TRACKS[1], isLocal: true }, TRACKS[2]],
+    queueIndex: 99,
+    positionMs: 999_999,
+    durationMs: 180_000,
+    repeatMode: 'one',
+    shuffle: true,
+    volume: 1.8,
+  });
+  assert.ok(restored);
+  assert.equal(restored.queue.length, 2);
+  assert.equal(restored.queueIndex, 1);
+  assert.equal(restored.positionMs, 180_000);
+  assert.equal(restored.repeatMode, 'one');
+  assert.equal(restored.shuffle, true);
+  assert.equal(restored.volume, 1);
+});
+
+test('getNextStageScene cycles through all upstream Stage backdrops cleanly', () => {
+  assert.equal(getNextStageScene(STAGE_SCENES[0]), STAGE_SCENES[1]);
+  assert.equal(getNextStageScene(STAGE_SCENES[STAGE_SCENES.length - 1]), STAGE_SCENES[0]);
 });

@@ -23,6 +23,22 @@ export type SponsorCategory = 'sponsor' | 'intro' | 'outro' | 'music_offtopic' |
 
 export type ThemeAccentMode = 'dynamic' | 'violet';
 
+export type StageLyricsStyle = 'KINETIC_WORD' | 'KARAOKE_LINE' | 'MINIMALIST' | 'HIDDEN';
+
+export type StageFontDesign = 'ROUNDED' | 'SANS' | 'SERIF' | 'MONOSPACED';
+
+export type StageSceneStyle = 'Aurora' | 'Ember' | 'Ocean' | 'Midnight' | 'Monolith' | 'Neon';
+
+export interface SavedPlaybackState {
+  queue: Track[];
+  queueIndex: number;
+  positionMs: number;
+  durationMs: number;
+  repeatMode: RepeatMode;
+  shuffle: boolean;
+  volume: number;
+}
+
 export interface LyricWord {
   startMs: number;
   endMs: number;
@@ -149,6 +165,24 @@ export interface CadenceSettings {
   lyricsFontScale: number; // 0.85..1.35
   themeAccentMode: ThemeAccentMode;
   animatedNowPlayingGradient: boolean;
+  // Kinetic Stage, Ambient Edge-Lighting, Lock-Screen Clock & Live Wallpaper (upstream v3-v10)
+  desktopWallpaperEnabled: boolean;
+  desktopWallpaperDim: number; // 0..0.75
+  desktopWallpaperShowLyrics: boolean;
+  stageSceneStyle: StageSceneStyle;
+  stageAutoCycle: boolean;
+  stageCycleSeconds: number; // 6..30
+  stageLyricsStyle: StageLyricsStyle;
+  stageLyricsScale: number; // 0.75..1.4
+  stageFontDesign: StageFontDesign;
+  stageShowAlbumArtBackdrop: boolean;
+  stageBeatIntensity: number; // 0..1.5
+  stageShowTrackWatermark: boolean;
+  stagePulseOverlayEnabled: boolean;
+  stageShowLockScreenClock: boolean;
+  ambientEdgeLightingEnabled: boolean;
+  ambientEdgeLightingIntensity: number; // 0.2..1.0
+  connectRelayUrl: string;
   minimizeToTray: boolean;
   globalMediaKeys: boolean;
   taskbarControls: boolean;

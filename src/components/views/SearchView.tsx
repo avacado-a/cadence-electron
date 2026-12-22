@@ -155,6 +155,68 @@ export function SearchView({
         </div>
       ) : (
         <div className="space-y-8" data-testid="search-results">
+          {filter === 'all' && results.sections[0]?.title === 'Top Result' && results.sections[0].items[0] && (() => {
+            const top = results.sections[0].items[0];
+            return (
+              <section className="space-y-2.5" data-testid="search-top-result">
+                <h2 className="font-display text-base font-bold text-white">Top Result</h2>
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-4 p-4 rounded-2xl bg-gradient-to-br from-white/[0.08] via-white/[0.04] to-transparent border border-white/[0.09]">
+                  <Artwork
+                    src={top.artworkUrl}
+                    alt={top.title}
+                    accentColor={top.track?.accentColor || '#8C7AFF'}
+                    className="w-20 h-20 shadow-xl shrink-0"
+                    roundedClass={top.kind === 'artist' ? 'rounded-full' : 'rounded-xl'}
+                  />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#87EDFF]">
+                      {top.kind === 'song' ? 'Song' : top.kind === 'artist' ? 'Artist' : top.kind === 'album' ? 'Album' : 'Playlist'}
+                    </div>
+                    <div className="font-display text-xl font-bold text-white truncate">
+                      {top.title}
+                    </div>
+                    <div className="text-sm text-white/65 truncate">{top.subtitle}</div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {top.kind === 'song' && top.track ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onPlayTrack(top.track!, visibleTracks)}
+                          className="px-4 py-2 rounded-lg bg-white text-black hover:bg-white/90 text-xs font-bold flex items-center gap-1.5 transition-colors"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          <span>Play</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onAddToQueue(top.track!)}
+                          aria-label={`Add ${top.title} to Queue`}
+                          className="p-2 rounded-lg bg-white/10 hover:bg-white/16 text-white transition-colors"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenDetail({
+                            type: top.kind === 'artist' ? 'artist' : top.kind === 'album' ? 'album' : 'playlist',
+                            id: top.id,
+                          })
+                        }
+                        className="px-4 py-2 rounded-lg bg-white text-black hover:bg-white/90 text-xs font-bold transition-colors"
+                      >
+                        Open
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
+
           {visibleTracks.length > 0 && (
             <section className="space-y-2.5">
               <h2 className="font-display text-base font-bold text-white">Songs</h2>

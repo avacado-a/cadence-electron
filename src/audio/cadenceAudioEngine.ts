@@ -71,9 +71,12 @@ export class CadenceWebAudioEngine {
   private ytPlayer: YTPlayerInstance | null = null;
   private ytReady = false;
   private ytLoading = false;
-  private pendingYtCommand: { videoId: string; autoPlay: boolean } | null = null;
+  private pendingYtCommand: { videoId: string; autoPlay: boolean; startSeconds?: number } | null = null;
+  private ytRetryCount = 0;
+  private ytWatchdogTimer: number | null = null;
   private onPlaybackStateChange?: (playing: boolean) => void;
   private onTrackEnded?: () => void;
+  private onPlaybackError?: (message: string) => void;
 
   private currentTrack: Track | null = null;
   private isPlaying = false;
@@ -88,9 +91,47 @@ export class CadenceWebAudioEngine {
   public setCallbacks(cbs: {
     onPlaybackStateChange?: (playing: boolean) => void;
     onTrackEnded?: () => void;
+    onPlaybackError?: (message: string) => void;
   }): void {
     this.onPlaybackStateChange = cbs.onPlaybackStateChange;
     this.onTrackEnded = cbs.onTrackEnded;
+    this.onPlaybackError = cbs.onPlaybackError;
+  }
+
+  private clearYtWatchdog(): void {
+    if (this.ytWatchdogTimer !== null) {
+      window.clearTimeout(this.ytWatchdogTimer);
+      this.ytWatchdogTimer = null;
+    }
+  }
+
+  // Matches upstream v14: 25s timeout watchdog with retry chain and cold-start buffering nudge
+  private scheduleYtWatchdog(videoId: string): void {
+    this.clearYtWatchdog();
+    if (typeof window === 'undefined') return;
+    this.ytWatchdogTimer = window.setTimeout(() => {
+      if (!this.isPlaying || !this.currentTrack || this.currentTrack.id !== videoId) return;
+      if (!this.ytReady || !this.ytPlayer) return;
+      try {
+        const state = this.ytPlayer.getPlayerState();
+        // 1 = PLAYING
+        if (state === 1) return;
+        if (this.ytRetryCount < 2) {
+          this.ytRetryCount += 1;
+          const resumeSec = Math.max(0, Math.floor(this.virtualPositionMs / 1000));
+          // Retry nudge on cold-start/buffering stall (upstream v11/v14)
+          this.ytPlayer.loadVideoById(videoId, resumeSec);
+          this.ytPlayer.playVideo();
+          this.scheduleYtWatchdog(videoId);
+        } else {
+          this.onPlaybackError?.(
+            'YouTube stream timed out on this track. Check your connection or try the next song.',
+          );
+        }
+      } catch {
+        // Ignore transient iframe error
+      }
+    }, 25_000);
   }
 
   private isYouTubeTrack(track: Track | null): boolean {
@@ -123,27 +164,55 @@ export class CadenceWebAudioEngine {
               this.ytReady = true;
               this.ytPlayer?.setVolume(Math.round(this.volume * 100));
               if (this.pendingYtCommand) {
-                const { videoId, autoPlay } = this.pendingYtCommand;
+                const { videoId, autoPlay, startSeconds = 0 } = this.pendingYtCommand;
                 this.pendingYtCommand = null;
                 if (autoPlay) {
-                  this.ytPlayer?.loadVideoById(videoId, 0);
+                  this.ytPlayer?.loadVideoById(videoId, startSeconds);
+                  this.scheduleYtWatchdog(videoId);
                 } else {
-                  this.ytPlayer?.cueVideoById(videoId, 0);
+                  this.ytPlayer?.cueVideoById(videoId, startSeconds);
                 }
               }
             },
             onStateChange: (event) => {
               if (!this.isYouTubeTrack(this.currentTrack)) return;
               if (event.data === 1) {
+                this.ytRetryCount = 0;
+                this.clearYtWatchdog();
                 this.isPlaying = true;
                 this.onPlaybackStateChange?.(true);
               } else if (event.data === 2) {
+                this.clearYtWatchdog();
                 this.isPlaying = false;
                 this.onPlaybackStateChange?.(false);
               } else if (event.data === 0) {
+                this.clearYtWatchdog();
                 this.isPlaying = false;
                 this.onTrackEnded?.();
+              } else if (event.data === 3 && this.currentTrack && this.isPlaying) {
+                // Buffering: arm stall watchdog if not already running
+                if (this.ytWatchdogTimer === null) {
+                  this.scheduleYtWatchdog(this.currentTrack.id);
+                }
               }
+            },
+            onError: () => {
+              this.clearYtWatchdog();
+              if (!this.currentTrack) return;
+              if (this.ytRetryCount < 1 && this.isPlaying && this.ytPlayer) {
+                this.ytRetryCount += 1;
+                const resumeSec = Math.max(0, Math.floor(this.virtualPositionMs / 1000));
+                try {
+                  this.ytPlayer.loadVideoById(this.currentTrack.id, resumeSec);
+                  this.scheduleYtWatchdog(this.currentTrack.id);
+                  return;
+                } catch {
+                  // fall through to callback
+                }
+              }
+              this.onPlaybackError?.(
+                `Unable to stream "${this.currentTrack.title}" via YouTube embed. Skipping or try another version.`,
+              );
             },
           },
         });
@@ -287,7 +356,15 @@ export class CadenceWebAudioEngine {
     }
   }
 
-  public loadTrack(track: Track, autoPlay: boolean, settings: CadenceSettings): void {
+  public loadTrack(
+    track: Track,
+    autoPlay: boolean,
+    settings: CadenceSettings,
+    startSeconds = 0,
+  ): void {
+    this.clearYtWatchdog();
+    this.ytRetryCount = 0;
+
     if (this.audioEl) {
       this.audioEl.pause();
     }
@@ -299,8 +376,9 @@ export class CadenceWebAudioEngine {
       }
     }
 
+    const safeStartSec = Math.max(0, Number.isFinite(startSeconds) ? startSeconds : 0);
     this.currentTrack = track;
-    this.virtualPositionMs = 0;
+    this.virtualPositionMs = Math.floor(safeStartSec * 1000);
     this.lastTickTime = performance.now();
     this.isPlaying = autoPlay;
 
@@ -314,6 +392,7 @@ export class CadenceWebAudioEngine {
         });
       }
       this.audioEl.src = track.localFileUrl;
+      this.audioEl.currentTime = safeStartSec;
       this.audioEl.playbackRate = settings.playbackSpeed;
       if (this.ensureWebAudioGraph() && this.ctx && this.inputBus && !this.mediaSource) {
         try {
@@ -336,16 +415,17 @@ export class CadenceWebAudioEngine {
         try {
           this.ytPlayer.setVolume(Math.round(this.volume * 100));
           if (autoPlay) {
-            this.ytPlayer.loadVideoById(track.id, 0);
+            this.ytPlayer.loadVideoById(track.id, safeStartSec);
+            this.scheduleYtWatchdog(track.id);
           } else {
-            this.ytPlayer.cueVideoById(track.id, 0);
+            this.ytPlayer.cueVideoById(track.id, safeStartSec);
           }
           this.ytPlayer.setPlaybackRate(settings.playbackSpeed);
         } catch {
           // Fallback to timer if iframe blocked
         }
       } else {
-        this.pendingYtCommand = { videoId: track.id, autoPlay };
+        this.pendingYtCommand = { videoId: track.id, autoPlay, startSeconds: safeStartSec };
       }
     }
   }
@@ -367,17 +447,23 @@ export class CadenceWebAudioEngine {
       if (this.ytReady && this.ytPlayer) {
         try {
           this.ytPlayer.playVideo();
+          this.scheduleYtWatchdog(this.currentTrack.id);
         } catch {
           // Fallback timer continues
         }
       } else {
-        this.pendingYtCommand = { videoId: this.currentTrack.id, autoPlay: true };
+        this.pendingYtCommand = {
+          videoId: this.currentTrack.id,
+          autoPlay: true,
+          startSeconds: Math.max(0, Math.floor(this.virtualPositionMs / 1000)),
+        };
       }
     }
   }
 
   public pause(): void {
     this.isPlaying = false;
+    this.clearYtWatchdog();
     if (this.audioEl) {
       this.audioEl.pause();
     }
@@ -505,6 +591,7 @@ export class CadenceWebAudioEngine {
   }
 
   public destroy(): void {
+    this.clearYtWatchdog();
     if (this.audioEl) {
       this.audioEl.pause();
       this.audioEl.src = '';
