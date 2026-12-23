@@ -10,11 +10,13 @@ import {
   getActiveWordIndex,
   getNextStageScene,
   getNextTrackIndex,
+  isEmbedDisabledError,
   navBack,
   navForward,
   normalizeConnectRelayUrl,
   normalizeConnectTrack,
   parseLrc,
+  pickAlternatePlayableTrack,
   pushNavEntry,
   reorderQueue,
   sanitizeSavedPlaybackState,
@@ -23,10 +25,16 @@ import {
   STAGE_SCENES,
 } from './cadenceLogic';
 import {
+  cleanGooglevideoUrl,
+  clearResolvedAudioStream,
   computeConnectAccountKey,
   computeSapisidHash,
   extractSapisid,
+  getCachedResolvedAudioStream,
   isAllowedAudioProxyUrl,
+  pickBestAudioFormat,
+  registerResolvedAudioStream,
+  sanitizeRemoteResolverConfig,
 } from '../../server/ytmService';
 import {
   compareVersions,
@@ -315,4 +323,150 @@ test('pickWindowsReleaseAsset and parseGithubReleasePayload select the Setup ins
     assets: rawAssets,
   });
   assert.equal(upToDate.status, 'up-to-date');
+});
+
+test('cleanGooglevideoUrl strips range params and rejects ads or untrusted hosts', () => {
+  const cleaned = cleanGooglevideoUrl(
+    'https://rr2---sn-abc.googlevideo.com/videoplayback?itag=18&clen=4321000&range=0-999&rn=3&rbuf=0&mime=video%2Fmp4',
+  );
+  assert.ok(cleaned);
+  assert.equal(cleaned.itag, 18);
+  assert.equal(cleaned.contentLength, 4321000);
+  assert.equal(cleaned.mimeType, 'video/mp4');
+  assert.ok(!cleaned.url.includes('range='));
+  assert.ok(!cleaned.url.includes('rn='));
+  assert.ok(!cleaned.url.includes('rbuf='));
+
+  assert.equal(
+    cleanGooglevideoUrl('https://rr2---sn-abc.googlevideo.com/videoplayback?itag=140&adformat=15_1'),
+    null,
+  );
+  assert.equal(cleanGooglevideoUrl('https://evil.example.com/videoplayback?itag=140'), null);
+  assert.equal(cleanGooglevideoUrl('http://rr2---sn-abc.googlevideo.com/videoplayback?itag=140'), null);
+});
+
+test('sanitizeRemoteResolverConfig parses upstream worker payload and rejects unsafe templates', () => {
+  const cfg = sanitizeRemoteResolverConfig({
+    config: {
+      playbackMode: 'webview',
+      webViewPlayerUrlTemplate: 'https://www.youtube.com/watch?v={videoId}',
+      webViewTimeoutSec: 99,
+      clients: [
+        {
+          tag: 'ANDROID_VR',
+          clientName: 'ANDROID_VR',
+          clientVersion: '1.60.19',
+          clientIdHeader: '28',
+          userAgent: 'TestUA',
+          useAuth: false,
+        },
+        { tag: 'BROKEN_ENTRY' },
+      ],
+    },
+  });
+  assert.equal(cfg.playbackMode, 'webview');
+  assert.equal(cfg.webViewPlayerUrlTemplate, 'https://www.youtube.com/watch?v={videoId}');
+  assert.equal(cfg.webViewTimeoutSec, 25);
+  assert.equal(cfg.clients?.length, 1);
+
+  const unsafe = sanitizeRemoteResolverConfig({
+    config: {
+      playbackMode: 'webview',
+      webViewPlayerUrlTemplate: 'https://evil.example.com/watch?v={videoId}',
+    },
+  });
+  assert.equal(unsafe.webViewPlayerUrlTemplate, 'https://www.youtube.com/watch?v={videoId}');
+});
+
+test('pickBestAudioFormat prefers audio/mp4, then audio/webm, then progressive itag 18 MP4', () => {
+  const prog = [
+    {
+      itag: 18,
+      mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+      bitrate: 500000,
+      contentLength: '3500000',
+      url: 'https://rr1---sn-abc.googlevideo.com/videoplayback?itag=18',
+    },
+  ];
+  const adaptive = [
+    {
+      itag: 251,
+      mimeType: 'audio/webm; codecs="opus"',
+      bitrate: 160000,
+      url: 'https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251',
+    },
+    {
+      itag: 140,
+      mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+      bitrate: 128000,
+      url: 'https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140',
+    },
+  ];
+
+  assert.equal(pickBestAudioFormat(adaptive, prog)?.mimeType.includes('audio/mp4'), true);
+  assert.equal(pickBestAudioFormat([adaptive[0]], prog)?.mimeType.includes('audio/webm'), true);
+  assert.equal(pickBestAudioFormat([], prog)?.mimeType.includes('video/mp4'), true);
+  assert.equal(
+    pickBestAudioFormat(
+      [{ itag: 140, mimeType: 'audio/mp4', signatureCipher: 's=abc' }],
+      [],
+    ),
+    null,
+  );
+});
+
+test('registerResolvedAudioStream stores and clears webview-captured streams securely', () => {
+  const vid = 'AbCdEf12345';
+  assert.equal(
+    registerResolvedAudioStream({
+      videoId: vid,
+      url: 'https://evil.example.com/videoplayback',
+      mimeType: 'video/mp4',
+      bitrate: 96000,
+      contentLength: 1000,
+      sourceClient: 'WEBVIEW',
+      userAgent: 'TestUA',
+      expiresAtMs: Date.now() + 60_000,
+    }),
+    false,
+  );
+
+  assert.equal(
+    registerResolvedAudioStream({
+      videoId: vid,
+      url: 'https://rr3---sn-abc.googlevideo.com/videoplayback?itag=18',
+      mimeType: 'video/mp4',
+      bitrate: 96000,
+      contentLength: 1000,
+      sourceClient: 'WEBVIEW',
+      userAgent: 'TestUA',
+      expiresAtMs: Date.now() + 60_000,
+    }),
+    true,
+  );
+  assert.equal(getCachedResolvedAudioStream(vid)?.sourceClient, 'WEBVIEW');
+  clearResolvedAudioStream(vid);
+  assert.equal(getCachedResolvedAudioStream(vid), null);
+});
+
+test('isEmbedDisabledError and pickAlternatePlayableTrack choose closest audio/lyric upload', () => {
+  assert.equal(isEmbedDisabledError(101), true);
+  assert.equal(isEmbedDisabledError(150), true);
+  assert.equal(isEmbedDisabledError(100), false);
+
+  const target = {
+    id: 'origVid1234',
+    title: "Choosin' Texas",
+    artist: 'Ella Langley',
+    durationMs: 220_000,
+  };
+  const candidates = [
+    { ...TRACKS[0], id: 'origVid1234', title: "Choosin' Texas", artist: 'Ella Langley', durationMs: 220_000 },
+    { ...TRACKS[0], id: 'karaoke1234', title: "Choosin' Texas (Karaoke Version)", artist: 'Karaoke Band', durationMs: 220_000 },
+    { ...TRACKS[0], id: 'altLyric123', title: "Choosin' Texas (Lyrics)", artist: 'Ella Langley', durationMs: 221_000 },
+    { ...TRACKS[0], id: 'liveVid1234', title: "Choosin' Texas (Live)", artist: 'Ella Langley', durationMs: 240_000 },
+  ];
+
+  const picked = pickAlternatePlayableTrack(target, candidates, new Set(['origVid1234']));
+  assert.equal(picked?.id, 'altLyric123');
 });

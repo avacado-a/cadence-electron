@@ -852,6 +852,7 @@ export default function App() {
       onPlaybackStateChange: (playing) => setIsPlaying(playing),
       onTrackEnded: () => handleNext(),
       onPlaybackError: (message) => showToast(message),
+      onPlaybackNotice: (message) => showToast(message),
     });
   }, [
     engine,

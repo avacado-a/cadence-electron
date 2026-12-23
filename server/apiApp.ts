@@ -8,6 +8,7 @@ import {
   extractSapisid,
   fetchRealLyrics,
   fetchRealSponsorBlock,
+  fetchRemoteResolverConfig,
   fetchYtmAccountInfo,
   fetchYtmDetail,
   fetchYtmExplore,
@@ -15,8 +16,10 @@ import {
   fetchYtmLibrary,
   fetchYtmSearch,
   fetchYtmUpNext,
+  getCachedResolvedAudioStream,
   isAllowedAudioProxyUrl,
   resolveYtmAudioStream,
+  type ResolvedAudioStream,
   type YtmAuthContext,
 } from './ytmService';
 import { checkGithubReleaseUpdate } from './githubUpdater';
@@ -253,12 +256,44 @@ export function createCadenceApiApp(options: CadenceApiAppOptions = {}): express
     }
     const auth = getSessionFromReq(req);
     const forceRefresh = req.query.refresh === '1';
+    const preferWebview = req.query.preferWebview === '1';
+
+    if (preferWebview && !forceRefresh) {
+      const cached = getCachedResolvedAudioStream(videoId, auth);
+      if (cached) {
+        res.json({
+          ok: true,
+          videoId: cached.videoId,
+          mimeType: cached.mimeType,
+          bitrate: cached.bitrate,
+          contentLength: cached.contentLength,
+          sourceClient: cached.sourceClient,
+          playbackMode: cached.sourceClient === 'WEBVIEW' ? 'webview' : 'innertube',
+          proxyUrl: `/api/ytm/audio-proxy/${encodeURIComponent(cached.videoId)}`,
+        });
+        return;
+      }
+      const cfg = await fetchRemoteResolverConfig(false);
+      if (cfg.playbackMode === 'webview') {
+        res.json({
+          ok: false,
+          status: 'WEBVIEW_PREFERRED',
+          reason: 'Upstream resolver prefers hidden browser stream extraction.',
+          playbackMode: 'webview',
+          clientErrors: [],
+        });
+        return;
+      }
+    }
+
     const result = await resolveYtmAudioStream(videoId, auth, forceRefresh);
     if (!result.ok) {
       res.json({
         ok: false,
         status: result.status,
         reason: result.reason,
+        playbackMode: result.playbackMode,
+        clientErrors: result.clientErrors,
       });
       return;
     }
@@ -269,6 +304,7 @@ export function createCadenceApiApp(options: CadenceApiAppOptions = {}): express
       bitrate: result.stream.bitrate,
       contentLength: result.stream.contentLength,
       sourceClient: result.stream.sourceClient,
+      playbackMode: result.playbackMode,
       proxyUrl: `/api/ytm/audio-proxy/${encodeURIComponent(result.stream.videoId)}`,
     });
   });
@@ -297,18 +333,24 @@ export function createCadenceApiApp(options: CadenceApiAppOptions = {}): express
       if (!res.writableEnded) controller.abort();
     });
 
-    const forwardHeaders: Record<string, string> = {
-      'User-Agent': resolved.stream.userAgent,
-      Accept: '*/*',
+    const buildUpstreamHeaders = (stream: ResolvedAudioStream): Record<string, string> => {
+      const headers: Record<string, string> = {
+        'User-Agent': stream.userAgent,
+        Accept: '*/*',
+      };
+      if (stream.origin) headers.Origin = stream.origin;
+      if (stream.referer) headers.Referer = stream.referer;
+      if (stream.cookieHeader) headers.Cookie = stream.cookieHeader;
+      const range = req.header('range');
+      if (range && /^bytes=\d*-\d*$/.test(range.trim())) {
+        headers.Range = range.trim();
+      }
+      return headers;
     };
-    const range = req.header('range');
-    if (range && /^bytes=\d*-\d*$/.test(range.trim())) {
-      forwardHeaders.Range = range.trim();
-    }
 
     try {
       let upstream = await fetch(resolved.stream.url, {
-        headers: forwardHeaders,
+        headers: buildUpstreamHeaders(resolved.stream),
         signal: controller.signal,
       });
 
@@ -317,7 +359,7 @@ export function createCadenceApiApp(options: CadenceApiAppOptions = {}): express
         resolved = await resolveYtmAudioStream(videoId, auth, true);
         if (resolved.ok && isAllowedAudioProxyUrl(resolved.stream.url)) {
           upstream = await fetch(resolved.stream.url, {
-            headers: { ...forwardHeaders, 'User-Agent': resolved.stream.userAgent },
+            headers: buildUpstreamHeaders(resolved.stream),
             signal: controller.signal,
           });
         }

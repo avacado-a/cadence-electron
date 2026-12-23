@@ -36,6 +36,21 @@ export interface CadenceDesktopAPI {
   updatePlaybackState: (payload: { title: string; artist: string; isPlaying: boolean }) => Promise<{ ok: boolean }>;
   selectMusicFolder: () => Promise<{ canceled: boolean; folderPath?: string; files: LocalAudioFileInfo[] }>;
   signInGoogleYtm: () => Promise<{ canceled: boolean; cookie?: string }>;
+  resolveStreamViaBrowser: (
+    videoId: string,
+    forceRefresh?: boolean,
+  ) => Promise<
+    | {
+        ok: true;
+        videoId: string;
+        mimeType: string;
+        bitrate: number;
+        contentLength: number;
+        sourceClient: string;
+        proxyUrl: string;
+      }
+    | { ok: false; reason: string }
+  >;
   getAppVersion: () => Promise<AppVersionInfo>;
   checkForUpdates: (repo?: string) => Promise<UpdateCheckResult>;
   downloadAndInstallUpdate: (asset: ReleaseAssetInfo) => Promise<{ ok: boolean; mode?: 'installer' | 'portable'; error?: string }>;
@@ -56,6 +71,8 @@ const api: CadenceDesktopAPI = {
   updatePlaybackState: (payload) => ipcRenderer.invoke('cadence:update-playback-state', payload),
   selectMusicFolder: () => ipcRenderer.invoke('cadence:select-music-folder'),
   signInGoogleYtm: () => ipcRenderer.invoke('cadence:google-sign-in'),
+  resolveStreamViaBrowser: (videoId, forceRefresh) =>
+    ipcRenderer.invoke('cadence:resolve-stream-via-browser', videoId, forceRefresh),
   getAppVersion: () => ipcRenderer.invoke('cadence:get-app-version'),
   checkForUpdates: (repo) => ipcRenderer.invoke('cadence:check-for-updates', repo),
   downloadAndInstallUpdate: (asset) => ipcRenderer.invoke('cadence:download-and-install-update', asset),

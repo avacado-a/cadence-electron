@@ -1,6 +1,11 @@
-import { apiResolveAudioStream } from '../api/cadenceApi';
+import { apiResolveAudioStream, apiSearchYtm } from '../api/cadenceApi';
+import { getDesktopBridge, isElectronRuntime } from '../electron/desktopBridge';
 import type { CadenceSettings, Track } from '../models/cadence';
-import { EQ_FREQUENCIES } from '../utils/cadenceLogic';
+import {
+  EQ_FREQUENCIES,
+  isEmbedDisabledError,
+  pickAlternatePlayableTrack,
+} from '../utils/cadenceLogic';
 
 export type PlaybackSource = 'none' | 'local' | 'innertube' | 'youtube-embed';
 
@@ -105,10 +110,15 @@ export class CadenceWebAudioEngine {
   private videoMode = false;
   private loadGeneration = 0;
   private lastStreamError: string | null = null;
+  private activeVideoId = '';
+  private webviewRetriedIds = new Set<string>();
+  private triedAlternateIds = new Set<string>();
+  private alternateAttempts = 0;
 
   private onPlaybackStateChange?: (playing: boolean) => void;
   private onTrackEnded?: () => void;
   private onPlaybackError?: (message: string) => void;
+  private onPlaybackNotice?: (message: string) => void;
   private onSourceChange?: (source: PlaybackSource) => void;
 
   private currentTrack: Track | null = null;
@@ -126,11 +136,13 @@ export class CadenceWebAudioEngine {
     onPlaybackStateChange?: (playing: boolean) => void;
     onTrackEnded?: () => void;
     onPlaybackError?: (message: string) => void;
+    onPlaybackNotice?: (message: string) => void;
     onSourceChange?: (source: PlaybackSource) => void;
   }): void {
     this.onPlaybackStateChange = cbs.onPlaybackStateChange;
     this.onTrackEnded = cbs.onTrackEnded;
     this.onPlaybackError = cbs.onPlaybackError;
+    this.onPlaybackNotice = cbs.onPlaybackNotice;
     this.onSourceChange = cbs.onSourceChange;
   }
 
@@ -227,9 +239,19 @@ export class CadenceWebAudioEngine {
       });
       this.audioEl.addEventListener('error', () => {
         if (this.activeSource === 'innertube' && this.currentTrack && this.lastSettings) {
+          const track = this.currentTrack;
+          const settings = this.lastSettings;
           const resumeSec = Math.max(0, this.savedPositionMs / 1000);
+          const videoId = this.activeVideoId || track.id;
+          // Inside Electron, allow one fresh hidden-browser stream re-capture if URL expired
+          if (isElectronRuntime() && !this.webviewRetriedIds.has(videoId)) {
+            this.webviewRetriedIds.add(videoId);
+            const gen = this.loadGeneration;
+            void this.retryViaElectronBrowser(gen, track, videoId, settings, resumeSec);
+            return;
+          }
           this.lastStreamError = 'Direct audio stream ended or was blocked';
-          this.startYouTubeEmbed(this.currentTrack, this.isPlaying, this.lastSettings, resumeSec);
+          this.startYouTubeEmbed(track, this.isPlaying, settings, resumeSec, videoId);
         } else if (this.activeSource === 'local' && this.currentTrack) {
           this.isPlaying = false;
           this.onPlaybackStateChange?.(false);
@@ -324,13 +346,36 @@ export class CadenceWebAudioEngine {
             onError: (event) => {
               const errCode = event?.data ?? -1;
               const ytErr = describeYtError(errCode);
-              console.error('[Cadence Audio] YT error:', errCode, ytErr, this.currentTrack?.id);
+              const failingId = this.activeVideoId || this.currentTrack?.id || '';
+              console.error('[Cadence Audio] YT error:', errCode, ytErr, failingId);
               if (this.activeSource !== 'youtube-embed') return;
               this.clearYtWatchdog();
               this.ytActuallyPlaying = false;
+              if (!this.currentTrack) return;
+
+              // Automatically try an alternate playable upload when rights-holder disables embedding (101/150)
+              if (
+                isEmbedDisabledError(errCode) &&
+                this.lastSettings &&
+                this.alternateAttempts < 2
+              ) {
+                const gen = this.loadGeneration;
+                const track = this.currentTrack;
+                const settings = this.lastSettings;
+                const resumeSec = Math.max(0, this.savedPositionMs / 1000);
+                void this.tryAlternateVersionFallback(
+                  gen,
+                  track,
+                  failingId,
+                  settings,
+                  resumeSec,
+                  ytErr,
+                );
+                return;
+              }
+
               this.isPlaying = false;
               this.onPlaybackStateChange?.(false);
-              if (!this.currentTrack) return;
               const extra =
                 this.lastStreamError && this.lastStreamError.toLowerCase().includes('bot')
                   ? ' YouTube requires verification or a signed-in Google account on this network.'
@@ -508,7 +553,10 @@ export class CadenceWebAudioEngine {
     autoPlay: boolean,
     settings: CadenceSettings,
     startSeconds: number,
+    videoIdOverride?: string,
   ): void {
+    const targetId = videoIdOverride || track.id;
+    this.activeVideoId = targetId;
     this.setActiveSource('youtube-embed');
     this.ytActuallyPlaying = false;
     this.initYouTubePlayer();
@@ -519,11 +567,11 @@ export class CadenceWebAudioEngine {
         this.ytPlayer.setVolume(Math.round(this.volume * 100));
         this.ytPlayer.setPlaybackRate(settings.playbackSpeed);
         if (autoPlay) {
-          this.ytPlayer.loadVideoById(track.id, startSeconds);
+          this.ytPlayer.loadVideoById(targetId, startSeconds);
           this.ytPlayer.playVideo();
-          this.scheduleYtWatchdog(track.id);
+          this.scheduleYtWatchdog(targetId);
         } else {
-          this.ytPlayer.cueVideoById(track.id, startSeconds);
+          this.ytPlayer.cueVideoById(targetId, startSeconds);
         }
       } catch {
         this.isPlaying = false;
@@ -531,7 +579,7 @@ export class CadenceWebAudioEngine {
         this.onPlaybackError?.(`Unable to initialize YouTube player for "${track.title}".`);
       }
     } else {
-      this.pendingYtCommand = { videoId: track.id, autoPlay, startSeconds };
+      this.pendingYtCommand = { videoId: targetId, autoPlay, startSeconds };
     }
   }
 
@@ -546,6 +594,10 @@ export class CadenceWebAudioEngine {
     this.ytRetryCount = 0;
     this.ytActuallyPlaying = false;
     this.lastStreamError = null;
+    this.activeVideoId = track.id;
+    this.webviewRetriedIds.clear();
+    this.triedAlternateIds = new Set([track.id]);
+    this.alternateAttempts = 0;
     this.lastSettings = settings;
 
     if (this.audioEl) {
@@ -588,13 +640,13 @@ export class CadenceWebAudioEngine {
       }
 
       if (!autoPlay) {
-        // Cued on cold start: prepare YT embed silently; resolve direct stream when user hits Play
+        // Cued on cold start: prepare silently; resolve direct stream when user hits Play
         this.setActiveSource('none');
         this.pendingYtCommand = null;
         return;
       }
 
-      // Primary Song Mode path: resolve direct InnerTube stream -> Web Audio 10-band EQ + FFT Pulse Halo
+      // Primary Song Mode path: resolve direct audio stream -> Web Audio 10-band EQ + FFT Pulse Halo
       this.setActiveSource('innertube');
       this.ensureWebAudioGraph();
       void this.resolveAndPlayDirectStream(gen, track, settings, safeStartSec);
@@ -605,31 +657,19 @@ export class CadenceWebAudioEngine {
     }
   }
 
-  private async resolveAndPlayDirectStream(
+  private async playProxyUrl(
     gen: number,
     track: Track,
+    videoId: string,
+    proxyUrl: string,
     settings: CadenceSettings,
     startSeconds: number,
-  ): Promise<void> {
-    const resolved = await apiResolveAudioStream(track.id);
-    if (gen !== this.loadGeneration || this.currentTrack?.id !== track.id) return;
-
-    if (!resolved.ok) {
-      this.lastStreamError = resolved.reason;
-      console.warn(
-        '[Cadence Audio] Direct stream unavailable, falling back to YT embed:',
-        resolved.status,
-        resolved.reason,
-        track.id,
-      );
-      // Seamless fallback to official YouTube Music iframe embed
-      this.startYouTubeEmbed(track, this.isPlaying, settings, startSeconds);
-      return;
-    }
-
+  ): Promise<boolean> {
+    if (gen !== this.loadGeneration || this.currentTrack?.id !== track.id) return false;
+    this.activeVideoId = videoId;
     const el = this.ensureAudioElement();
     this.setActiveSource('innertube');
-    el.src = resolved.proxyUrl;
+    el.src = proxyUrl;
     el.playbackRate = settings.playbackSpeed;
     this.attachAudioElementToWebAudio(el);
     this.applySettings(settings);
@@ -646,16 +686,187 @@ export class CadenceWebAudioEngine {
       el.addEventListener('loadedmetadata', startAt, { once: true });
     }
 
-    if (this.isPlaying) {
-      try {
-        await el.play();
-      } catch (err) {
-        if (gen !== this.loadGeneration) return;
-        const msg = err instanceof Error ? err.message : 'Playback blocked by browser.';
-        this.lastStreamError = msg;
-        this.startYouTubeEmbed(track, true, settings, startSeconds);
+    if (!this.isPlaying) return true;
+    try {
+      await el.play();
+      return true;
+    } catch (err) {
+      if (gen !== this.loadGeneration) return false;
+      const msg = err instanceof Error ? err.message : 'Playback blocked by browser.';
+      this.lastStreamError = msg;
+      console.warn('[Cadence Audio] Direct <audio> play failed:', msg);
+      return false;
+    }
+  }
+
+  private async retryViaElectronBrowser(
+    gen: number,
+    track: Track,
+    videoId: string,
+    settings: CadenceSettings,
+    startSeconds: number,
+  ): Promise<void> {
+    console.warn('[Cadence Audio] Retrying stream capture via hidden browser:', videoId);
+    const refreshed = await getDesktopBridge().resolveStreamViaBrowser(videoId, true);
+    if (gen !== this.loadGeneration || this.currentTrack?.id !== track.id) return;
+    if (refreshed.ok) {
+      const played = await this.playProxyUrl(
+        gen,
+        track,
+        videoId,
+        `${refreshed.proxyUrl}?t=${Date.now()}`,
+        settings,
+        startSeconds,
+      );
+      if (played) return;
+    } else {
+      this.lastStreamError = refreshed.reason;
+    }
+    this.startYouTubeEmbed(track, this.isPlaying, settings, startSeconds, videoId);
+  }
+
+  private async tryAlternateVersionFallback(
+    gen: number,
+    track: Track,
+    failingId: string,
+    settings: CadenceSettings,
+    startSeconds: number,
+    ytErr: string,
+  ): Promise<void> {
+    this.triedAlternateIds.add(failingId);
+    this.alternateAttempts += 1;
+
+    const cleanArtist = track.artist.replace(/\s*-\s*Topic$/i, '').split(/[,&•]/)[0]?.trim() || '';
+    const searchQuery = `${track.title} ${cleanArtist} audio`.trim();
+
+    try {
+      const [allRes, songRes] = await Promise.all([
+        apiSearchYtm(searchQuery, 'all'),
+        apiSearchYtm(`${track.title} ${cleanArtist}`.trim(), 'songs'),
+      ]);
+      if (gen !== this.loadGeneration || this.currentTrack?.id !== track.id) return;
+
+      const combined = [...allRes.tracks, ...songRes.tracks];
+      const alternate = pickAlternatePlayableTrack(track, combined, this.triedAlternateIds);
+      if (!alternate) {
+        this.isPlaying = false;
+        this.onPlaybackStateChange?.(false);
+        this.onPlaybackError?.(`Cannot play "${track.title}": ${ytErr}`);
+        return;
+      }
+
+      this.triedAlternateIds.add(alternate.id);
+      console.warn(
+        '[Cadence Audio] Embed disabled, trying alternate upload:',
+        track.id,
+        '->',
+        alternate.id,
+        alternate.title,
+      );
+      this.onPlaybackNotice?.(`Trying playable alternate version of "${track.title}"`);
+
+      if (isElectronRuntime()) {
+        const browserRes = await getDesktopBridge().resolveStreamViaBrowser(alternate.id, false);
+        if (gen !== this.loadGeneration || this.currentTrack?.id !== track.id) return;
+        if (browserRes.ok) {
+          const played = await this.playProxyUrl(
+            gen,
+            track,
+            alternate.id,
+            browserRes.proxyUrl,
+            settings,
+            startSeconds,
+          );
+          if (played) return;
+        }
+      }
+
+      this.startYouTubeEmbed(track, true, settings, startSeconds, alternate.id);
+    } catch {
+      if (gen !== this.loadGeneration || this.currentTrack?.id !== track.id) return;
+      this.isPlaying = false;
+      this.onPlaybackStateChange?.(false);
+      this.onPlaybackError?.(`Cannot play "${track.title}": ${ytErr}`);
+    }
+  }
+
+  private async resolveAndPlayDirectStream(
+    gen: number,
+    track: Track,
+    settings: CadenceSettings,
+    startSeconds: number,
+  ): Promise<void> {
+    const inElectron = isElectronRuntime();
+    let resolved = await apiResolveAudioStream(track.id, false, inElectron);
+    if (gen !== this.loadGeneration || this.currentTrack?.id !== track.id) return;
+
+    if (resolved.ok) {
+      const played = await this.playProxyUrl(
+        gen,
+        track,
+        track.id,
+        resolved.proxyUrl,
+        settings,
+        startSeconds,
+      );
+      if (played) return;
+    }
+
+    // In Windows Electron, match upstream Cadence WebViewStreamResolver to play tracks even when
+    // InnerTube direct URLs are blocked or rights-holders disable third-party iframe embeds (101/150).
+    if (inElectron) {
+      console.info(
+        '[Cadence Audio] Resolving stream via hidden browser:',
+        track.id,
+        resolved.ok ? 'play_retry' : resolved.status,
+      );
+      const browserRes = await getDesktopBridge().resolveStreamViaBrowser(track.id, false);
+      if (gen !== this.loadGeneration || this.currentTrack?.id !== track.id) return;
+      if (browserRes.ok) {
+        const played = await this.playProxyUrl(
+          gen,
+          track,
+          track.id,
+          browserRes.proxyUrl,
+          settings,
+          startSeconds,
+        );
+        if (played) return;
+      } else {
+        this.lastStreamError = browserRes.reason;
+        console.warn('[Cadence Audio] Hidden browser stream resolver failed:', browserRes.reason);
+      }
+
+      // If we skipped InnerTube initially because preferWebview was active, give InnerTube one quick try
+      if (!resolved.ok && resolved.status === 'WEBVIEW_PREFERRED') {
+        resolved = await apiResolveAudioStream(track.id, false, false);
+        if (gen !== this.loadGeneration || this.currentTrack?.id !== track.id) return;
+        if (resolved.ok) {
+          const played = await this.playProxyUrl(
+            gen,
+            track,
+            track.id,
+            resolved.proxyUrl,
+            settings,
+            startSeconds,
+          );
+          if (played) return;
+        }
       }
     }
+
+    if (!resolved.ok) {
+      this.lastStreamError = resolved.reason;
+      console.warn(
+        '[Cadence Audio] Direct stream unavailable, falling back to YT embed:',
+        resolved.status,
+        resolved.reason,
+        resolved.clientErrors ?? [],
+        track.id,
+      );
+    }
+
+    this.startYouTubeEmbed(track, this.isPlaying, settings, startSeconds);
   }
 
   public play(settings: CadenceSettings): void {

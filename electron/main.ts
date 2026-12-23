@@ -8,6 +8,7 @@ import {
   nativeImage,
   net,
   protocol,
+  session,
   shell,
   Tray,
 } from 'electron';
@@ -20,6 +21,12 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createCadenceApiApp } from '../server/apiApp';
 import { checkGithubReleaseUpdate } from '../server/githubUpdater';
+import {
+  cleanGooglevideoUrl,
+  clearResolvedAudioStream,
+  fetchRemoteResolverConfig,
+  registerResolvedAudioStream,
+} from '../server/ytmService';
 import {
   DEFAULT_UPDATE_REPO,
   isAllowedGithubDownloadUrl,
@@ -462,6 +469,261 @@ function downloadFileWithRedirects(
 
 let updateDownloadInFlight = false;
 
+const STRICT_YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+// Static document-start script mirroring upstream Cadence WebViewStreamResolver.swift:
+// disables MediaSource so YouTube's HTML5 player assigns a direct progressive googlevideo.com URL.
+const DISABLE_MSE_SCRIPT = `
+(function() {
+  try {
+    Object.defineProperty(window, 'MediaSource', { get: function() { return undefined; }, configurable: true });
+    Object.defineProperty(window, 'ManagedMediaSource', { get: function() { return undefined; }, configurable: true });
+  } catch (e) {
+    try { window.MediaSource = undefined; } catch (_) {}
+    try { window.ManagedMediaSource = undefined; } catch (_) {}
+  }
+})();
+`;
+
+const POLL_STREAM_SCRIPT = `
+(function() {
+  var skipBtn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
+  if (skipBtn) { try { skipBtn.click(); } catch (e) {} }
+  if (document.querySelector('.ad-showing')) return null;
+
+  var els = document.querySelectorAll('video,audio');
+  for (var i = 0; i < els.length; i++) {
+    var el = els[i];
+    try { el.muted = true; el.volume = 0; } catch (e) {}
+    var src = el.currentSrc || el.src || '';
+    if (src.indexOf('https://') === 0 && src.indexOf('googlevideo.com') !== -1 && src.indexOf('/videoplayback') !== -1) {
+      return src;
+    }
+    if (el.paused && el.play) { try { el.play(); } catch (e) {} }
+  }
+
+  try {
+    var entries = performance.getEntriesByType('resource') || [];
+    for (var j = entries.length - 1; j >= 0; j--) {
+      var name = entries[j].name || '';
+      if (
+        name.indexOf('https://') === 0 &&
+        name.indexOf('googlevideo.com') !== -1 &&
+        name.indexOf('/videoplayback') !== -1 &&
+        name.indexOf('adformat=') === -1 &&
+        (name.indexOf('mime=audio') !== -1 || name.indexOf('itag=18') !== -1 || name.indexOf('itag=22') !== -1 || name.indexOf('itag=140') !== -1 || name.indexOf('itag=251') !== -1)
+      ) {
+        return name;
+      }
+    }
+  } catch (e) {}
+  return null;
+})();
+`;
+
+let activeStreamResolverCancel: (() => void) | null = null;
+
+async function resolveStreamViaHiddenBrowser(
+  videoId: string,
+  forceRefresh = false,
+): Promise<
+  | {
+      ok: true;
+      videoId: string;
+      mimeType: string;
+      bitrate: number;
+      contentLength: number;
+      sourceClient: string;
+      proxyUrl: string;
+    }
+  | { ok: false; reason: string }
+> {
+  if (!STRICT_YT_ID_RE.test(videoId)) {
+    return { ok: false, reason: 'Invalid YouTube video ID.' };
+  }
+
+  if (forceRefresh) {
+    clearResolvedAudioStream(videoId);
+  }
+
+  // Cancel any earlier in-flight browser resolve (e.g. rapid track skip)
+  if (activeStreamResolverCancel) {
+    activeStreamResolverCancel();
+    activeStreamResolverCancel = null;
+  }
+
+  const remoteConfig = await fetchRemoteResolverConfig(false);
+  const targetUrl = remoteConfig.webViewPlayerUrlTemplate.replace('{videoId}', videoId);
+  const timeoutMs = Math.max(6_000, Math.min(20_000, Math.round(remoteConfig.webViewTimeoutSec * 1000)));
+
+  // Avoid fresh-profile consent stalls on YouTube watch pages
+  try {
+    await session.defaultSession.cookies.set({
+      url: 'https://www.youtube.com',
+      name: 'SOCS',
+      value: 'CAI',
+      domain: '.youtube.com',
+      path: '/',
+      secure: true,
+    });
+  } catch {
+    // Non-fatal
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let pollTimer: NodeJS.Timeout | null = null;
+    let timeoutTimer: NodeJS.Timeout | null = null;
+
+    const resolverWin = new BrowserWindow({
+      width: 320,
+      height: 240,
+      show: false,
+      focusable: false,
+      skipTaskbar: true,
+      backgroundColor: '#000000',
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        backgroundThrottling: false,
+      },
+    });
+
+    resolverWin.webContents.setAudioMuted(true);
+    const chromeUserAgent = resolverWin.webContents
+      .getUserAgent()
+      .replace(/\s*Electron\/[\d.]+/i, '');
+    resolverWin.webContents.setUserAgent(chromeUserAgent);
+    resolverWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+    const finish = (
+      result:
+        | {
+            ok: true;
+            videoId: string;
+            mimeType: string;
+            bitrate: number;
+            contentLength: number;
+            sourceClient: string;
+            proxyUrl: string;
+          }
+        | { ok: false; reason: string },
+    ) => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (activeStreamResolverCancel === cancel) {
+        activeStreamResolverCancel = null;
+      }
+      try {
+        if (!resolverWin.isDestroyed()) {
+          if (resolverWin.webContents.debugger.isAttached()) {
+            resolverWin.webContents.debugger.detach();
+          }
+          resolverWin.destroy();
+        }
+      } catch {
+        // Ignore teardown errors
+      }
+      resolve(result);
+    };
+
+    const cancel = () => finish({ ok: false, reason: 'Cancelled by newer track request.' });
+    activeStreamResolverCancel = cancel;
+
+    resolverWin.on('closed', () => finish({ ok: false, reason: 'Resolver window closed.' }));
+
+    const startPolling = () => {
+      if (settled || pollTimer) return;
+      pollTimer = setInterval(async () => {
+        if (settled || resolverWin.isDestroyed()) return;
+        try {
+          const rawUrl = (await resolverWin.webContents.executeJavaScript(
+            POLL_STREAM_SCRIPT,
+            true,
+          )) as unknown;
+          if (typeof rawUrl !== 'string' || !rawUrl) return;
+          const cleaned = cleanGooglevideoUrl(rawUrl);
+          if (!cleaned) return;
+
+          // Attach YouTube cookies strictly in main-process memory so /api/ytm/audio-proxy succeeds
+          let cookieHeader = '';
+          try {
+            const ytCookies = await resolverWin.webContents.session.cookies.get({
+              domain: 'youtube.com',
+            });
+            if (ytCookies.length > 0) {
+              cookieHeader = ytCookies.map((c) => `${c.name}=${c.value}`).join('; ');
+            }
+          } catch {
+            // Optional
+          }
+
+          const registered = registerResolvedAudioStream({
+            videoId,
+            url: cleaned.url,
+            mimeType: cleaned.mimeType,
+            bitrate: cleaned.itag === 22 ? 192000 : cleaned.itag === 18 ? 96000 : 128000,
+            contentLength: cleaned.contentLength,
+            sourceClient: 'WEBVIEW',
+            userAgent: chromeUserAgent,
+            origin: 'https://www.youtube.com',
+            referer: 'https://www.youtube.com/',
+            cookieHeader: cookieHeader || undefined,
+            expiresAtMs: Date.now() + 2 * 60 * 60 * 1000,
+          });
+
+          if (!registered) return;
+
+          finish({
+            ok: true,
+            videoId,
+            mimeType: cleaned.mimeType,
+            bitrate: cleaned.itag === 22 ? 192000 : cleaned.itag === 18 ? 96000 : 128000,
+            contentLength: cleaned.contentLength,
+            sourceClient: 'WEBVIEW',
+            proxyUrl: `/api/ytm/audio-proxy/${encodeURIComponent(videoId)}`,
+          });
+        } catch {
+          // Ignore transient script errors while page is navigating
+        }
+      }, 280);
+    };
+
+    timeoutTimer = setTimeout(() => {
+      finish({ ok: false, reason: 'Timed out waiting for YouTube web stream URL.' });
+    }, timeoutMs);
+
+    void (async () => {
+      try {
+        resolverWin.webContents.debugger.attach('1.3');
+        await resolverWin.webContents.debugger.sendCommand('Page.enable');
+        await resolverWin.webContents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
+          source: DISABLE_MSE_SCRIPT,
+        });
+      } catch {
+        // Proceed with polling even if debugger attachment is unavailable
+      }
+      if (settled || resolverWin.isDestroyed()) return;
+      resolverWin.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
+        if (isMainFrame && code !== -3) {
+          finish({ ok: false, reason: `YouTube page failed to load (${desc || code}).` });
+        }
+      });
+      startPolling();
+      void resolverWin.loadURL(targetUrl);
+    })();
+  });
+}
+
 function registerIpcHandlers() {
   ipcMain.handle('cadence:window-minimize', () => {
     mainWindow?.minimize();
@@ -596,6 +858,17 @@ function registerIpcHandlers() {
       );
     });
   });
+
+  // --- Hidden Browser Stream Resolver (bypasses rights-holder embed blocks 101/150) ---
+  ipcMain.handle(
+    'cadence:resolve-stream-via-browser',
+    async (_event, videoId: unknown, forceRefresh?: unknown) => {
+      if (typeof videoId !== 'string') {
+        return { ok: false, reason: 'Invalid YouTube video ID.' };
+      }
+      return resolveStreamViaHiddenBrowser(videoId, forceRefresh === true);
+    },
+  );
 
   // --- GitHub Releases Automatic Updater IPC ---
   ipcMain.handle('cadence:get-app-version', () => ({
@@ -745,6 +1018,10 @@ if (!singleInstanceLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    if (activeStreamResolverCancel) {
+      activeStreamResolverCancel();
+      activeStreamResolverCancel = null;
+    }
     if (embeddedServer) {
       embeddedServer.close();
       embeddedServer = null;

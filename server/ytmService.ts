@@ -159,14 +159,24 @@ export interface ResolvedAudioStream {
   contentLength: number;
   sourceClient: string;
   userAgent: string;
+  origin?: string;
+  referer?: string;
+  /** Server-side-only cookie header for proxying browser-captured googlevideo URLs. Never returned to renderer. */
+  cookieHeader?: string;
   expiresAtMs: number;
 }
 
 export type ResolveAudioStreamResult =
-  | { ok: true; stream: ResolvedAudioStream }
-  | { ok: false; status: string; reason: string };
+  | { ok: true; stream: ResolvedAudioStream; playbackMode: 'innertube' | 'webview' }
+  | {
+      ok: false;
+      status: string;
+      reason: string;
+      playbackMode: 'innertube' | 'webview';
+      clientErrors: string[];
+    };
 
-interface InnerTubeStreamClient {
+export interface InnerTubeStreamClient {
   name: string;
   clientName: string;
   clientVersion: string;
@@ -178,7 +188,20 @@ interface InnerTubeStreamClient {
   useAuth: boolean;
 }
 
-const STREAM_CLIENTS: InnerTubeStreamClient[] = [
+export interface RemoteResolverConfig {
+  playbackMode: 'innertube' | 'webview';
+  clients?: InnerTubeStreamClient[];
+  webViewOrder: 'before' | 'after';
+  webViewPlayerUrlTemplate: string;
+  webViewTimeoutSec: number;
+}
+
+const DEFAULT_WEBVIEW_URL_TEMPLATE = 'https://www.youtube.com/watch?v={videoId}';
+const RESOLVER_CONFIG_URL = 'https://cadence-connect.sidhparikh.workers.dev/resolver-config';
+const RESOLVER_CONFIG_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_SIGNATURE_TIMESTAMP = 20779;
+
+const DEFAULT_STREAM_CLIENTS: InnerTubeStreamClient[] = [
   {
     name: 'IOS',
     clientName: 'IOS',
@@ -237,11 +260,207 @@ const STREAM_CLIENTS: InnerTubeStreamClient[] = [
   },
 ];
 
+let cachedRemoteConfig: RemoteResolverConfig | null = null;
+let cachedRemoteConfigAtMs = 0;
+
+/**
+ * Strips range/rn/rbuf chunk parameters from a captured googlevideo.com URL
+ * and enforces strict HTTPS *.googlevideo.com host allowlisting.
+ */
+export function cleanGooglevideoUrl(rawUrl: string): {
+  url: string;
+  itag: number;
+  contentLength: number;
+  mimeType: string;
+} | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!isAllowedAudioProxyUrl(parsed.toString())) return null;
+    if (!parsed.pathname.includes('/videoplayback')) return null;
+    if (parsed.searchParams.has('adformat')) return null;
+
+    for (const key of ['range', 'rn', 'rbuf']) {
+      parsed.searchParams.delete(key);
+    }
+
+    const itag = parseInt(parsed.searchParams.get('itag') || '0', 10) || 0;
+    const contentLength = parseInt(parsed.searchParams.get('clen') || '0', 10) || 0;
+    const rawMime = parsed.searchParams.get('mime') || '';
+    const mimeType =
+      rawMime.startsWith('audio/') || rawMime.startsWith('video/mp4')
+        ? rawMime
+        : itag === 251 || itag === 250 || itag === 249
+          ? 'audio/webm'
+          : itag === 18 || itag === 22
+            ? 'video/mp4'
+            : 'audio/mp4';
+
+    return {
+      url: parsed.toString(),
+      itag,
+      contentLength,
+      mimeType,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isAllowedYouTubeWatchTemplate(template: string): boolean {
+  if (!template.includes('{videoId}')) return false;
+  try {
+    const probe = new URL(template.replace('{videoId}', 'dQw4w9WgXcQ'));
+    if (probe.protocol !== 'https:') return false;
+    const host = probe.hostname.toLowerCase();
+    return host === 'www.youtube.com' || host === 'music.youtube.com' || host === 'm.youtube.com';
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeRemoteResolverConfig(raw: unknown): RemoteResolverConfig {
+  const defaults: RemoteResolverConfig = {
+    playbackMode: 'innertube',
+    webViewOrder: 'after',
+    webViewPlayerUrlTemplate: DEFAULT_WEBVIEW_URL_TEMPLATE,
+    webViewTimeoutSec: 14,
+  };
+  const root = asDict(raw);
+  const cfg = asDict(root?.config) ?? root;
+  if (!cfg) return defaults;
+
+  const playbackMode: 'innertube' | 'webview' =
+    cfg.playbackMode === 'webview' ? 'webview' : 'innertube';
+  const webViewOrder: 'before' | 'after' = cfg.webViewOrder === 'before' ? 'before' : 'after';
+
+  const rawTemplate =
+    typeof cfg.webViewPlayerUrlTemplate === 'string'
+      ? cfg.webViewPlayerUrlTemplate
+      : typeof cfg.webViewUrlTemplate === 'string'
+        ? cfg.webViewUrlTemplate
+        : '';
+  const webViewPlayerUrlTemplate = isAllowedYouTubeWatchTemplate(rawTemplate)
+    ? rawTemplate
+    : DEFAULT_WEBVIEW_URL_TEMPLATE;
+
+  const rawTimeout =
+    typeof cfg.webViewTimeoutSec === 'number' && Number.isFinite(cfg.webViewTimeoutSec)
+      ? cfg.webViewTimeoutSec
+      : 14;
+  const webViewTimeoutSec = Math.max(6, Math.min(25, rawTimeout));
+
+  let clients: InnerTubeStreamClient[] | undefined;
+  if (Array.isArray(cfg.clients)) {
+    const validClients: InnerTubeStreamClient[] = [];
+    for (const entry of cfg.clients) {
+      const c = asDict(entry);
+      if (!c) continue;
+      const name = typeof c.tag === 'string' ? c.tag.trim() : typeof c.name === 'string' ? c.name.trim() : '';
+      const clientName = typeof c.clientName === 'string' ? c.clientName.trim() : '';
+      const clientVersion = typeof c.clientVersion === 'string' ? c.clientVersion.trim() : '';
+      const clientIdHeader = typeof c.clientIdHeader === 'string' ? c.clientIdHeader.trim() : '';
+      const userAgent = typeof c.userAgent === 'string' ? c.userAgent.trim() : '';
+      const osName = typeof c.osName === 'string' ? c.osName.trim() : 'Android';
+      const osVersion = typeof c.osVersion === 'string' ? c.osVersion.trim() : '12';
+      const deviceModel = typeof c.deviceModel === 'string' ? c.deviceModel.trim() : 'Device';
+      if (!name || !clientName || !clientVersion || !clientIdHeader || !userAgent) continue;
+      validClients.push({
+        name,
+        clientName,
+        clientVersion,
+        clientIdHeader,
+        userAgent,
+        osName,
+        osVersion,
+        deviceModel,
+        useAuth: Boolean(c.useAuth),
+      });
+    }
+    if (validClients.length > 0) {
+      clients = validClients;
+    }
+  }
+
+  return {
+    playbackMode,
+    clients,
+    webViewOrder,
+    webViewPlayerUrlTemplate,
+    webViewTimeoutSec,
+  };
+}
+
+export async function fetchRemoteResolverConfig(force = false): Promise<RemoteResolverConfig> {
+  if (!force && cachedRemoteConfig && Date.now() - cachedRemoteConfigAtMs < RESOLVER_CONFIG_TTL_MS) {
+    return cachedRemoteConfig;
+  }
+  try {
+    const resp = await fetch(RESOLVER_CONFIG_URL, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (resp.ok) {
+      const json = await resp.json();
+      cachedRemoteConfig = sanitizeRemoteResolverConfig(json);
+      cachedRemoteConfigAtMs = Date.now();
+      return cachedRemoteConfig;
+    }
+  } catch {
+    // Fall back gracefully to previous cached config or defaults
+  }
+  if (cachedRemoteConfig) return cachedRemoteConfig;
+  return sanitizeRemoteResolverConfig(null);
+}
+
 const streamCache = new Map<string, ResolvedAudioStream>();
 const STREAM_CACHE_MAX = 80;
 const STREAM_TTL_MS = 20 * 60 * 1000;
 
-function pickBestAudioFormat(adaptiveFormats: unknown[]): {
+function trimStreamCache(): void {
+  while (streamCache.size >= STREAM_CACHE_MAX) {
+    const oldestKey = streamCache.keys().next().value;
+    if (!oldestKey) break;
+    streamCache.delete(oldestKey);
+  }
+}
+
+/**
+ * Registers a verified HTTPS *.googlevideo.com stream captured by Electron's hidden
+ * browser resolver so `/api/ytm/audio-proxy/:videoId` streams it straight into Web Audio DSP.
+ */
+export function registerResolvedAudioStream(stream: ResolvedAudioStream): boolean {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(stream.videoId)) return false;
+  if (!isAllowedAudioProxyUrl(stream.url)) return false;
+  trimStreamCache();
+  streamCache.set(`${stream.videoId}:webview`, stream);
+  return true;
+}
+
+export function clearResolvedAudioStream(videoId: string): void {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return;
+  streamCache.delete(`${videoId}:webview`);
+  streamCache.delete(`${videoId}:anon`);
+  streamCache.delete(`${videoId}:auth`);
+}
+
+export function getCachedResolvedAudioStream(
+  videoId: string,
+  auth?: YtmAuthContext | null,
+): ResolvedAudioStream | null {
+  const now = Date.now() + 30_000;
+  const webviewCached = streamCache.get(`${videoId}:webview`);
+  if (webviewCached && webviewCached.expiresAtMs > now) return webviewCached;
+
+  const keyed = streamCache.get(`${videoId}:${auth?.sapisid ? 'auth' : 'anon'}`);
+  if (keyed && keyed.expiresAtMs > now) return keyed;
+
+  return null;
+}
+
+export function pickBestAudioFormat(
+  adaptiveFormats: unknown[],
+  progressiveFormats: unknown[] = [],
+): {
   url: string;
   mimeType: string;
   bitrate: number;
@@ -252,38 +471,49 @@ function pickBestAudioFormat(adaptiveFormats: unknown[]): {
     mimeType: string;
     bitrate: number;
     contentLength: number;
-    isMp4: boolean;
+    tier: number;
   }[] = [];
 
-  for (const raw of adaptiveFormats) {
-    const fmt = asDict(raw);
-    if (!fmt) continue;
-    const url = typeof fmt.url === 'string' ? fmt.url : '';
-    const mimeType = typeof fmt.mimeType === 'string' ? fmt.mimeType : '';
-    if (!url || !mimeType.startsWith('audio/')) continue;
-    if (!isAllowedAudioProxyUrl(url)) continue;
+  const inspectList = (list: unknown[], allowProgressiveMp4: boolean) => {
+    for (const raw of list) {
+      const fmt = asDict(raw);
+      if (!fmt) continue;
+      const url = typeof fmt.url === 'string' ? fmt.url : '';
+      const mimeType = typeof fmt.mimeType === 'string' ? fmt.mimeType : '';
+      if (!url || !mimeType || !isAllowedAudioProxyUrl(url)) continue;
 
-    const isMp4 = mimeType.includes('audio/mp4');
-    const isWebm = mimeType.includes('audio/webm');
-    if (!isMp4 && !isWebm) continue;
+      const isAudioMp4 = mimeType.includes('audio/mp4');
+      const isAudioWebm = mimeType.includes('audio/webm');
+      const itag = typeof fmt.itag === 'number' ? fmt.itag : 0;
+      const isProgressiveMp4 =
+        allowProgressiveMp4 &&
+        mimeType.includes('video/mp4') &&
+        (itag === 18 || itag === 22 || typeof fmt.audioQuality === 'string');
 
-    const bitrate = typeof fmt.bitrate === 'number' ? fmt.bitrate : 0;
-    const contentLengthRaw = fmt.contentLength;
-    const contentLength =
-      typeof contentLengthRaw === 'string'
-        ? parseInt(contentLengthRaw, 10) || 0
-        : typeof contentLengthRaw === 'number'
-          ? contentLengthRaw
-          : 0;
+      if (!isAudioMp4 && !isAudioWebm && !isProgressiveMp4) continue;
 
-    candidates.push({ url, mimeType, bitrate, contentLength, isMp4 });
-  }
+      const tier = isAudioMp4 ? 0 : isAudioWebm ? 1 : 2;
+      const bitrate = typeof fmt.bitrate === 'number' ? fmt.bitrate : 0;
+      const contentLengthRaw = fmt.contentLength;
+      const contentLength =
+        typeof contentLengthRaw === 'string'
+          ? parseInt(contentLengthRaw, 10) || 0
+          : typeof contentLengthRaw === 'number'
+            ? contentLengthRaw
+            : 0;
+
+      candidates.push({ url, mimeType, bitrate, contentLength, tier });
+    }
+  };
+
+  inspectList(adaptiveFormats, false);
+  inspectList(progressiveFormats, true);
 
   if (candidates.length === 0) return null;
 
-  // Prefer MP4/AAC for universal Electron/Chromium <audio> playback, then highest bitrate
+  // Prefer audio/mp4 (AAC), then audio/webm (Opus), then progressive MP4 (itag 18/22), highest bitrate first
   candidates.sort((a, b) => {
-    if (a.isMp4 !== b.isMp4) return a.isMp4 ? -1 : 1;
+    if (a.tier !== b.tier) return a.tier - b.tier;
     return b.bitrate - a.bitrate;
   });
 
@@ -296,10 +526,49 @@ function pickBestAudioFormat(adaptiveFormats: unknown[]): {
   };
 }
 
+let cachedAnonVisitorData = '';
+let cachedAnonVisitorAtMs = 0;
+
+async function getVisitorData(auth?: YtmAuthContext | null): Promise<string> {
+  if (auth?.visitorData) return auth.visitorData;
+  if (cachedAnonVisitorData && Date.now() - cachedAnonVisitorAtMs < 30 * 60 * 1000) {
+    return cachedAnonVisitorData;
+  }
+  try {
+    const resp = await fetch('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB_REMIX',
+            clientVersion: '1.20260301.01.00',
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (resp.ok) {
+      const json = (await resp.json()) as JsonDict;
+      const respCtx = asDict(json.responseContext);
+      if (typeof respCtx?.visitorData === 'string' && respCtx.visitorData) {
+        cachedAnonVisitorData = respCtx.visitorData;
+        cachedAnonVisitorAtMs = Date.now();
+        return cachedAnonVisitorData;
+      }
+    }
+  } catch {
+    // Optional optimization
+  }
+  return '';
+}
+
 /**
  * Port of upstream Cadence StreamResolver.swift:
- * Resolves a direct googlevideo.com audio stream using InnerTube player clients
- * (IOS -> ANDROID_VR -> TVHTML5_SIMPLY_EMBEDDED_PLAYER -> TVHTML5 -> IOS_AUTH).
+ * Checks live remote resolver-config + cached Electron browser-captured stream, then resolves
+ * via InnerTube player clients with signatureTimestamp & progressive MP4 fallback.
  */
 export async function resolveYtmAudioStream(
   videoId: string,
@@ -307,21 +576,38 @@ export async function resolveYtmAudioStream(
   forceRefresh = false,
 ): Promise<ResolveAudioStreamResult> {
   if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
-    return { ok: false, status: 'INVALID_ID', reason: 'Invalid YouTube video ID.' };
+    return {
+      ok: false,
+      status: 'INVALID_ID',
+      reason: 'Invalid YouTube video ID.',
+      playbackMode: 'innertube',
+      clientErrors: [],
+    };
   }
 
-  const cacheKey = `${videoId}:${auth?.sapisid ? 'auth' : 'anon'}`;
-  if (!forceRefresh) {
-    const cached = streamCache.get(cacheKey);
-    if (cached && cached.expiresAtMs > Date.now() + 30_000) {
-      return { ok: true, stream: cached };
+  if (forceRefresh) {
+    clearResolvedAudioStream(videoId);
+  } else {
+    const cached = getCachedResolvedAudioStream(videoId, auth);
+    if (cached) {
+      return {
+        ok: true,
+        stream: cached,
+        playbackMode: cached.sourceClient === 'WEBVIEW' ? 'webview' : 'innertube',
+      };
     }
   }
 
+  const remoteConfig = await fetchRemoteResolverConfig(false);
+  const clientsToTry = remoteConfig.clients?.length ? remoteConfig.clients : DEFAULT_STREAM_CLIENTS;
+  const visitorData = await getVisitorData(auth);
+  const cacheKey = `${videoId}:${auth?.sapisid ? 'auth' : 'anon'}`;
+
   let lastStatus = 'UNAVAILABLE';
   let lastReason = 'No playable direct audio stream found for this track.';
+  const clientErrors: string[] = [];
 
-  for (const client of STREAM_CLIENTS) {
+  for (const client of clientsToTry) {
     if (client.useAuth && (!auth?.cookie || !auth?.sapisid)) {
       continue;
     }
@@ -332,8 +618,8 @@ export async function resolveYtmAudioStream(
       'X-YouTube-Client-Name': client.clientIdHeader,
       'X-YouTube-Client-Version': client.clientVersion,
     };
-    if (auth?.visitorData) {
-      headers['X-Goog-Visitor-Id'] = auth.visitorData;
+    if (visitorData) {
+      headers['X-Goog-Visitor-Id'] = visitorData;
     }
     if (client.useAuth && auth?.cookie && auth?.sapisid) {
       headers.Cookie = auth.cookie;
@@ -346,6 +632,11 @@ export async function resolveYtmAudioStream(
       videoId,
       contentCheckOk: true,
       racyCheckOk: true,
+      playbackContext: {
+        contentPlaybackContext: {
+          signatureTimestamp: DEFAULT_SIGNATURE_TIMESTAMP,
+        },
+      },
       context: {
         client: {
           clientName: client.clientName,
@@ -369,6 +660,7 @@ export async function resolveYtmAudioStream(
       if (!resp.ok) {
         lastStatus = `HTTP_${resp.status}`;
         lastReason = `YouTube player endpoint returned HTTP ${resp.status} for ${client.name}.`;
+        clientErrors.push(`${client.name}: HTTP ${resp.status}`);
         continue;
       }
 
@@ -380,19 +672,19 @@ export async function resolveYtmAudioStream(
       if (status !== 'OK') {
         lastStatus = status;
         if (reason) lastReason = reason;
+        clientErrors.push(`${client.name}: ${status}${reason ? ` (${reason})` : ''}`);
         continue;
       }
 
       const streamingData = asDict(json.streamingData);
       const adaptiveFormats = asArray(streamingData?.adaptiveFormats);
       const formats = asArray(streamingData?.formats);
-      const best =
-        pickBestAudioFormat(adaptiveFormats) ??
-        pickBestAudioFormat(formats);
+      const best = pickBestAudioFormat(adaptiveFormats, formats);
 
       if (!best) {
         lastStatus = 'NO_DIRECT_URL';
         lastReason = `No direct audio URL returned by ${client.name}.`;
+        clientErrors.push(`${client.name}: NO_DIRECT_URL`);
         continue;
       }
 
@@ -416,19 +708,23 @@ export async function resolveYtmAudioStream(
         expiresAtMs: Date.now() + ttlMs,
       };
 
-      if (streamCache.size >= STREAM_CACHE_MAX) {
-        const oldestKey = streamCache.keys().next().value;
-        if (oldestKey) streamCache.delete(oldestKey);
-      }
+      trimStreamCache();
       streamCache.set(cacheKey, stream);
-      return { ok: true, stream };
+      return { ok: true, stream, playbackMode: remoteConfig.playbackMode };
     } catch (err) {
       lastStatus = 'NETWORK_ERROR';
       lastReason = err instanceof Error ? err.message : 'Failed to reach YouTube player endpoint.';
+      clientErrors.push(`${client.name}: NETWORK_ERROR`);
     }
   }
 
-  return { ok: false, status: lastStatus, reason: lastReason };
+  return {
+    ok: false,
+    status: lastStatus,
+    reason: lastReason,
+    playbackMode: remoteConfig.playbackMode,
+    clientErrors,
+  };
 }
 
 function asDict(val: unknown): JsonDict | null {

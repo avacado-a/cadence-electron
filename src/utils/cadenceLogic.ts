@@ -658,3 +658,78 @@ export function serializeConnectTrack(track: Track): Record<string, unknown> {
     codec: track.codec,
   };
 }
+
+export function isEmbedDisabledError(ytErrorCode: number): boolean {
+  return ytErrorCode === 101 || ytErrorCode === 150;
+}
+
+function normalizeMatchText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\s*-\s*topic$/i, '')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Picks the closest alternate playable YouTube upload (e.g., official lyric/audio upload)
+ * when a rights-holder blocks third-party iframe embedding on the primary video ID (Error 101/150).
+ */
+export function pickAlternatePlayableTrack(
+  target: Pick<Track, 'id' | 'title' | 'artist' | 'durationMs'>,
+  candidates: Track[],
+  excludeIds: ReadonlySet<string>,
+): Track | null {
+  const targetTitle = normalizeMatchText(target.title);
+  const targetArtist = normalizeMatchText(target.artist.split(/[,&•]/)[0] || '');
+  if (!targetTitle) return null;
+
+  const targetIsLive = /\blive\b/.test(target.title.toLowerCase());
+  const targetIsKaraoke = /\bkaraoke\b|\binstrumental\b|\bcover\b/.test(target.title.toLowerCase());
+  const targetIsRemix = /\bremix\b|\bslowed\b|\bsped up\b/.test(target.title.toLowerCase());
+
+  let bestTrack: Track | null = null;
+  let bestScore = -1;
+
+  for (const cand of candidates) {
+    if (!cand?.id || cand.id === target.id || excludeIds.has(cand.id)) continue;
+    if (!/^[A-Za-z0-9_-]{11}$/.test(cand.id)) continue;
+
+    const candTitle = normalizeMatchText(cand.title);
+    const candRawLower = cand.title.toLowerCase();
+    const candArtist = normalizeMatchText(cand.artist);
+
+    if (!candTitle) continue;
+    if (!candTitle.includes(targetTitle) && !targetTitle.includes(candTitle)) continue;
+
+    let score = 0;
+    if (candTitle === targetTitle) score += 45;
+    else score += 25;
+
+    if (targetArtist && (candArtist.includes(targetArtist) || candRawLower.includes(targetArtist))) {
+      score += 30;
+    }
+
+    if (/\blyrics?\b|\baudio\b/.test(candRawLower)) score += 12;
+    if (!targetIsLive && /\blive\b/.test(candRawLower)) score -= 25;
+    if (!targetIsKaraoke && /\bkaraoke\b|\binstrumental\b|\bcover\b/.test(candRawLower)) score -= 40;
+    if (!targetIsRemix && /\bremix\b|\bslowed\b|\bsped up\b|\bnightcore\b/.test(candRawLower)) score -= 30;
+
+    if (target.durationMs > 10_000 && cand.durationMs > 10_000) {
+      const diffSec = Math.abs(target.durationMs - cand.durationMs) / 1000;
+      if (diffSec <= 15) score += 15;
+      else if (diffSec <= 45) score += 6;
+      else if (diffSec > 120) score -= 20;
+    }
+
+    if (score >= 40 && score > bestScore) {
+      bestScore = score;
+      bestTrack = cand;
+    }
+  }
+
+  return bestTrack;
+}

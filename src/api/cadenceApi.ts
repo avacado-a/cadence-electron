@@ -25,13 +25,70 @@ export type StreamResolveResult =
       bitrate: number;
       contentLength: number;
       sourceClient: string;
+      playbackMode?: 'innertube' | 'webview';
       proxyUrl: string;
     }
   | {
       ok: false;
       status: string;
       reason: string;
+      playbackMode?: 'innertube' | 'webview';
+      clientErrors?: string[];
     };
+
+export async function apiResolveAudioStream(
+  videoId: string,
+  refresh = false,
+  preferWebview = false,
+): Promise<StreamResolveResult> {
+  const params = new URLSearchParams();
+  if (refresh) params.set('refresh', '1');
+  if (preferWebview) params.set('preferWebview', '1');
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  try {
+    const resp = await fetch(`/api/ytm/stream/${encodeURIComponent(videoId)}${qs}`, {
+      headers: authHeaders(),
+    });
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      videoId?: string;
+      mimeType?: string;
+      bitrate?: number;
+      contentLength?: number;
+      sourceClient?: string;
+      playbackMode?: 'innertube' | 'webview';
+      proxyUrl?: string;
+      status?: string;
+      reason?: string;
+      clientErrors?: string[];
+    };
+    if (!resp.ok || !data.ok || !data.proxyUrl) {
+      return {
+        ok: false,
+        status: data.status || `HTTP_${resp.status}`,
+        reason: data.reason || 'Direct audio stream unavailable for this track.',
+        playbackMode: data.playbackMode,
+        clientErrors: data.clientErrors,
+      };
+    }
+    return {
+      ok: true,
+      videoId: data.videoId || videoId,
+      mimeType: data.mimeType || 'audio/mp4',
+      bitrate: data.bitrate || 0,
+      contentLength: data.contentLength || 0,
+      sourceClient: data.sourceClient || 'InnerTube',
+      playbackMode: data.playbackMode,
+      proxyUrl: data.proxyUrl,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 'NETWORK_ERROR',
+      reason: err instanceof Error ? err.message : 'Unable to reach local audio stream resolver.',
+    };
+  }
+}
 
 export interface LiveBrowseItem {
   kind: 'song' | 'album' | 'playlist' | 'artist';
@@ -205,49 +262,4 @@ export async function apiFetchSponsorBlock(videoId: string): Promise<SponsorSegm
   if (!resp.ok) return [];
   const data = (await resp.json()) as { segments?: SponsorSegment[] };
   return data.segments ?? [];
-}
-
-export async function apiResolveAudioStream(
-  videoId: string,
-  refresh = false,
-): Promise<StreamResolveResult> {
-  const qs = refresh ? '?refresh=1' : '';
-  try {
-    const resp = await fetch(`/api/ytm/stream/${encodeURIComponent(videoId)}${qs}`, {
-      headers: authHeaders(),
-    });
-    const data = (await resp.json()) as {
-      ok?: boolean;
-      videoId?: string;
-      mimeType?: string;
-      bitrate?: number;
-      contentLength?: number;
-      sourceClient?: string;
-      proxyUrl?: string;
-      status?: string;
-      reason?: string;
-    };
-    if (!resp.ok || !data.ok || !data.proxyUrl) {
-      return {
-        ok: false,
-        status: data.status || `HTTP_${resp.status}`,
-        reason: data.reason || 'Direct audio stream unavailable for this track.',
-      };
-    }
-    return {
-      ok: true,
-      videoId: data.videoId || videoId,
-      mimeType: data.mimeType || 'audio/mp4',
-      bitrate: data.bitrate || 0,
-      contentLength: data.contentLength || 0,
-      sourceClient: data.sourceClient || 'InnerTube',
-      proxyUrl: data.proxyUrl,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      status: 'NETWORK_ERROR',
-      reason: err instanceof Error ? err.message : 'Unable to reach local audio stream resolver.',
-    };
-  }
 }

@@ -37,6 +37,21 @@ export interface CadenceDesktopAPI {
   updatePlaybackState: (payload: { title: string; artist: string; isPlaying: boolean }) => Promise<{ ok: boolean }>;
   selectMusicFolder: () => Promise<{ canceled: boolean; folderPath?: string; files: LocalAudioFileInfo[] }>;
   signInGoogleYtm: () => Promise<{ canceled: boolean; cookie?: string }>;
+  resolveStreamViaBrowser: (
+    videoId: string,
+    forceRefresh?: boolean,
+  ) => Promise<
+    | {
+        ok: true;
+        videoId: string;
+        mimeType: string;
+        bitrate: number;
+        contentLength: number;
+        sourceClient: string;
+        proxyUrl: string;
+      }
+    | { ok: false; reason: string }
+  >;
   getAppVersion: () => Promise<AppVersionInfo>;
   checkForUpdates: (repo?: string) => Promise<UpdateCheckResult>;
   downloadAndInstallUpdate: (asset: ReleaseAssetInfo) => Promise<{ ok: boolean; mode?: 'installer' | 'portable'; error?: string }>;
@@ -105,6 +120,10 @@ export function getDesktopBridge(): CadenceDesktopAPI {
     },
     selectMusicFolder: async () => ({ canceled: true, files: [] }),
     signInGoogleYtm: async () => ({ canceled: true }),
+    resolveStreamViaBrowser: async () => ({
+      ok: false,
+      reason: 'Hidden browser stream resolver runs inside the Windows desktop app.',
+    }),
     getAppVersion: async () => ({
       version: PREVIEW_VERSION,
       repo: DEFAULT_UPDATE_REPO,
