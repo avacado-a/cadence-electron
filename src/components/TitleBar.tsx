@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  Download,
   Home,
   Loader2,
   LogIn,
@@ -16,6 +17,7 @@ import { Artwork, CadenceLogo } from './CadenceLogo';
 import type { AuthSessionState } from '../api/cadenceApi';
 import type { Album, NavTab, Track } from '../models/cadence';
 import { formatMs } from '../utils/cadenceLogic';
+import type { UpdateCheckResult, UpdateState } from '../utils/updateLogic';
 
 interface TitleBarProps {
   activeTab: NavTab;
@@ -36,6 +38,10 @@ interface TitleBarProps {
   onOpenAlbum: (albumId: string) => void;
   authSession: AuthSessionState;
   onOpenSignIn: () => void;
+  updateState?: UpdateState;
+  updateInfo?: UpdateCheckResult | null;
+  updatePercent?: number;
+  onTriggerUpdate?: () => void;
   isMaximized: boolean;
   onMinimize: () => void;
   onToggleMaximize: () => void;
@@ -62,6 +68,10 @@ export function TitleBar({
   onOpenAlbum,
   authSession,
   onOpenSignIn,
+  updateState = 'idle',
+  updateInfo = null,
+  updatePercent = 0,
+  onTriggerUpdate,
   isMaximized,
   onMinimize,
   onToggleMaximize,
@@ -279,8 +289,39 @@ export function TitleBar({
         )}
       </div>
 
-      {/* Right: Google Account Sign In + Settings + Windows 11 Caption Controls */}
+      {/* Right: Update Button (when available) + Google Account Sign In + Settings + Windows 11 Caption Controls */}
       <div className="electron-no-drag flex items-center gap-1.5 shrink-0">
+        {onTriggerUpdate &&
+          (updateState === 'available' ||
+            updateState === 'downloading' ||
+            updateState === 'installing') && (
+            <button
+              type="button"
+              onClick={onTriggerUpdate}
+              disabled={updateState === 'downloading' || updateState === 'installing'}
+              aria-label={
+                updateState === 'downloading'
+                  ? `Downloading update ${updatePercent}%`
+                  : updateState === 'installing'
+                    ? 'Installing update'
+                    : `Update Cadence to version ${updateInfo?.latestVersion || ''}`
+              }
+              className="flex items-center gap-1.5 h-8 px-3 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-200 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-80"
+            >
+              {updateState === 'downloading' || updateState === 'installing' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {updateState === 'downloading'
+                  ? `${updatePercent}%`
+                  : updateState === 'installing'
+                    ? 'Updating...'
+                    : `Update v${updateInfo?.latestVersion || ''}`}
+              </span>
+            </button>
+          )}
         <button
           type="button"
           onClick={onOpenSignIn}

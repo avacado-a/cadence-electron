@@ -146,6 +146,8 @@ export const DEFAULT_SETTINGS: CadenceSettings = {
   connectRelayUrl: 'wss://cadence-connect.sidhparikh.workers.dev',
   connectDeviceName: 'Cadence Windows PC',
   connectRoomCode: '',
+  updateRepo: 'avacado-a/cadence-electron',
+  autoCheckUpdates: true,
   minimizeToTray: true,
   globalMediaKeys: true,
   taskbarControls: true,

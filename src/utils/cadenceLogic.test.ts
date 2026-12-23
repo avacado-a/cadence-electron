@@ -28,6 +28,14 @@ import {
   extractSapisid,
   isAllowedAudioProxyUrl,
 } from '../../server/ytmService';
+import {
+  compareVersions,
+  isAllowedGithubDownloadUrl,
+  isSafeInstallerFilename,
+  isValidGithubRepo,
+  parseGithubReleasePayload,
+  pickWindowsReleaseAsset,
+} from './updateLogic';
 import { ALBUMS, ARTISTS, INITIAL_PLAYLISTS, INITIAL_SESSIONS, TRACKS } from '../data/catalog';
 
 test('formatMs formats timestamps with padded seconds and handles edge cases', () => {
@@ -239,4 +247,72 @@ test('normalizeConnectTrack and serializeConnectTrack interoperate with Mac/iOS/
   assert.equal(outgoing.durationSeconds, 241);
   assert.equal(outgoing.thumbnailUrl, 'https://lh3.googleusercontent.com/example');
   assert.equal(outgoing.isVideo, false);
+});
+
+test('updateLogic validates GitHub repo slugs, download hosts, and installer filenames', () => {
+  assert.equal(isValidGithubRepo('avacado-a/cadence-electron'), true);
+  assert.equal(isValidGithubRepo('bad/../repo'), false);
+  assert.equal(isValidGithubRepo('https://github.com/a/b'), false);
+
+  assert.equal(
+    isAllowedGithubDownloadUrl('https://github.com/avacado-a/cadence-electron/releases/download/v1.0.15/Cadence-Setup-1.0.15-x64.exe'),
+    true,
+  );
+  assert.equal(
+    isAllowedGithubDownloadUrl('https://objects.githubusercontent.com/github-production-release-asset/123'),
+    true,
+  );
+  assert.equal(isAllowedGithubDownloadUrl('http://github.com/a/b/c.exe'), false);
+  assert.equal(isAllowedGithubDownloadUrl('https://evil.example.com/Cadence-Setup-1.0.15-x64.exe'), false);
+
+  assert.equal(isSafeInstallerFilename('Cadence-Setup-1.0.15-x64.exe'), true);
+  assert.equal(isSafeInstallerFilename('Cadence-Portable-1.0.15-build.12-x64.exe'), true);
+  assert.equal(isSafeInstallerFilename('../Cadence-Setup-1.0.15-x64.exe'), false);
+  assert.equal(isSafeInstallerFilename('malware.exe'), false);
+});
+
+test('compareVersions handles release and CI build prerelease tags accurately', () => {
+  assert.equal(compareVersions('v1.0.15', '1.0.14'), 1);
+  assert.equal(compareVersions('1.0.14', '1.0.14'), 0);
+  assert.equal(compareVersions('1.0.14-build.12', '1.0.14-build.9'), 1);
+  assert.equal(compareVersions('1.0.14', '1.0.14-build.9'), 1);
+  assert.equal(compareVersions('1.0.13', '1.0.14'), -1);
+});
+
+test('pickWindowsReleaseAsset and parseGithubReleasePayload select the Setup installer and detect updates', () => {
+  const rawAssets = [
+    {
+      name: 'Cadence-Portable-1.0.15-x64.exe',
+      browser_download_url: 'https://github.com/avacado-a/cadence-electron/releases/download/v1.0.15/Cadence-Portable-1.0.15-x64.exe',
+      size: 95_000_000,
+    },
+    {
+      name: 'Cadence-Setup-1.0.15-x64.exe',
+      browser_download_url: 'https://github.com/avacado-a/cadence-electron/releases/download/v1.0.15/Cadence-Setup-1.0.15-x64.exe',
+      size: 98_000_000,
+      digest: `sha256:${'a'.repeat(64)}`,
+    },
+  ];
+
+  const picked = pickWindowsReleaseAsset(rawAssets, false);
+  assert.ok(picked);
+  assert.equal(picked.kind, 'installer');
+  assert.equal(picked.sha256, 'a'.repeat(64));
+
+  const parsed = parseGithubReleasePayload('1.0.14', 'avacado-a/cadence-electron', {
+    tag_name: 'v1.0.15',
+    name: 'Cadence v1.0.15',
+    html_url: 'https://github.com/avacado-a/cadence-electron/releases/tag/v1.0.15',
+    body: 'Bug fixes and improvements',
+    assets: rawAssets,
+  });
+  assert.equal(parsed.status, 'available');
+  assert.equal(parsed.latestVersion, '1.0.15');
+  assert.equal(parsed.asset?.name, 'Cadence-Setup-1.0.15-x64.exe');
+
+  const upToDate = parseGithubReleasePayload('1.0.15', 'avacado-a/cadence-electron', {
+    tag_name: 'v1.0.15',
+    assets: rawAssets,
+  });
+  assert.equal(upToDate.status, 'up-to-date');
 });

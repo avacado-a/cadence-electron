@@ -1,3 +1,11 @@
+import {
+  DEFAULT_UPDATE_REPO,
+  isAllowedGithubReleaseUrl,
+  type ReleaseAssetInfo,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+} from '../utils/updateLogic';
+
 export type MediaCommand = 'toggle-play' | 'next' | 'previous';
 
 export interface LocalAudioFileInfo {
@@ -11,6 +19,13 @@ export interface LocalAudioFileInfo {
   sizeBytes: number;
 }
 
+export interface AppVersionInfo {
+  version: string;
+  repo: string;
+  isPackaged: boolean;
+  isPortable: boolean;
+}
+
 export interface CadenceDesktopAPI {
   isElectron: boolean;
   platform: string;
@@ -22,8 +37,13 @@ export interface CadenceDesktopAPI {
   updatePlaybackState: (payload: { title: string; artist: string; isPlaying: boolean }) => Promise<{ ok: boolean }>;
   selectMusicFolder: () => Promise<{ canceled: boolean; folderPath?: string; files: LocalAudioFileInfo[] }>;
   signInGoogleYtm: () => Promise<{ canceled: boolean; cookie?: string }>;
+  getAppVersion: () => Promise<AppVersionInfo>;
+  checkForUpdates: (repo?: string) => Promise<UpdateCheckResult>;
+  downloadAndInstallUpdate: (asset: ReleaseAssetInfo) => Promise<{ ok: boolean; mode?: 'installer' | 'portable'; error?: string }>;
+  openExternalUrl: (url: string) => Promise<{ ok: boolean }>;
   onWindowStateChange: (listener: (state: { isMaximized: boolean }) => void) => () => void;
   onMediaCommand: (listener: (command: MediaCommand) => void) => () => void;
+  onUpdateStatus: (listener: (event: UpdateProgressEvent) => void) => () => void;
 }
 
 declare global {
@@ -31,6 +51,8 @@ declare global {
     cadenceDesktop?: CadenceDesktopAPI;
   }
 }
+
+const PREVIEW_VERSION = '1.0.14';
 
 export function isElectronRuntime(): boolean {
   return typeof window !== 'undefined' && Boolean(window.cadenceDesktop?.isElectron);
@@ -83,7 +105,41 @@ export function getDesktopBridge(): CadenceDesktopAPI {
     },
     selectMusicFolder: async () => ({ canceled: true, files: [] }),
     signInGoogleYtm: async () => ({ canceled: true }),
+    getAppVersion: async () => ({
+      version: PREVIEW_VERSION,
+      repo: DEFAULT_UPDATE_REPO,
+      isPackaged: false,
+      isPortable: false,
+    }),
+    checkForUpdates: async (repo) => {
+      const targetRepo = (repo || DEFAULT_UPDATE_REPO).trim();
+      try {
+        const qs = new URLSearchParams({
+          repo: targetRepo,
+          currentVersion: PREVIEW_VERSION,
+        });
+        const resp = await fetch(`/api/updates/check?${qs.toString()}`);
+        return (await resp.json()) as UpdateCheckResult;
+      } catch (err) {
+        return {
+          status: 'error',
+          currentVersion: PREVIEW_VERSION,
+          repo: targetRepo,
+          message: err instanceof Error ? err.message : 'Unable to check for updates.',
+        };
+      }
+    },
+    downloadAndInstallUpdate: async () => ({
+      ok: false,
+      error: 'Automatic in-place installation runs inside the Windows desktop app.',
+    }),
+    openExternalUrl: async (url) => {
+      if (!isAllowedGithubReleaseUrl(url)) return { ok: false };
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return { ok: true };
+    },
     onWindowStateChange: () => () => {},
     onMediaCommand: () => () => {},
+    onUpdateStatus: () => () => {},
   };
 }

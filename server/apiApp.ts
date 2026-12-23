@@ -19,6 +19,8 @@ import {
   resolveYtmAudioStream,
   type YtmAuthContext,
 } from './ytmService';
+import { checkGithubReleaseUpdate } from './githubUpdater';
+import { DEFAULT_UPDATE_REPO, isValidGithubRepo } from '../src/utils/updateLogic';
 import type { SearchFilter } from '../src/models/cadence';
 
 const VALID_FILTERS = new Set<SearchFilter>(['all', 'songs', 'albums', 'artists', 'playlists']);
@@ -59,6 +61,25 @@ export function createCadenceApiApp(options: CadenceApiAppOptions = {}): express
   // --- Health check ---
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  // --- GitHub Releases Update Check ---
+  app.get('/api/updates/check', async (req, res) => {
+    const rawRepo = typeof req.query.repo === 'string' ? req.query.repo.trim() : DEFAULT_UPDATE_REPO;
+    const repo = rawRepo || DEFAULT_UPDATE_REPO;
+    if (!isValidGithubRepo(repo)) {
+      res.status(400).json({
+        status: 'error',
+        currentVersion: '1.0.14',
+        repo,
+        message: 'GitHub repository must be in the format owner/repo.',
+      });
+      return;
+    }
+    const rawVersion = typeof req.query.currentVersion === 'string' ? req.query.currentVersion.trim() : '';
+    const currentVersion = /^[0-9A-Za-z.+-]{1,40}$/.test(rawVersion) ? rawVersion : '1.0.14';
+    const result = await checkGithubReleaseUpdate({ repo, currentVersion });
+    res.json(result);
   });
 
   function buildConnectIdentity(session: YtmAuthContext): {

@@ -66,6 +66,7 @@ import {
   sanitizeSavedPlaybackState,
   type NavHistoryState,
 } from './utils/cadenceLogic';
+import type { UpdateCheckResult, UpdateState } from './utils/updateLogic';
 
 const STORAGE_SETTINGS_KEY = 'cadence_win_settings_v2';
 const STORAGE_LIKED_KEY = 'cadence_win_liked_v2';
@@ -208,6 +209,14 @@ export default function App() {
   const [showCreatePlaylist, setShowCreatePlaylist] = useState<boolean>(false);
   const [isMaximized, setIsMaximized] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Real GitHub Releases Automatic Updater state
+  const [appVersion, setAppVersion] = useState<string>('1.0.14');
+  const [updateState, setUpdateState] = useState<UpdateState>('idle');
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updatePercent, setUpdatePercent] = useState<number>(0);
+  const [updateMessage, setUpdateMessage] = useState<string | undefined>(undefined);
+  const autoCheckedUpdatesRef = useRef<boolean>(false);
 
   // Real Cadence Connect WebSocket client state (zero fake/placeholder devices)
   const connectClientRef = useRef<CadenceConnectClient | null>(null);
@@ -963,7 +972,7 @@ export default function App() {
     });
   }, [currentTrack, isPlaying, desktopBridge]);
 
-  // Subscribe to Electron window state & global media key commands
+  // Subscribe to Electron window state, global media keys & live update download progress
   useEffect(() => {
     const unsubWin = desktopBridge.onWindowStateChange((state) => {
       setIsMaximized(state.isMaximized);
@@ -973,11 +982,89 @@ export default function App() {
       if (cmd === 'next') handleNext();
       if (cmd === 'previous') handlePrevious();
     });
+    const unsubUpdate = desktopBridge.onUpdateStatus((evt) => {
+      if (evt.state === 'downloading') {
+        setUpdateState('downloading');
+        setUpdatePercent(evt.percent ?? 0);
+        setUpdateMessage(evt.message);
+      } else if (evt.state === 'installing') {
+        setUpdateState('installing');
+        setUpdatePercent(100);
+        setUpdateMessage(evt.message);
+      } else if (evt.state === 'error') {
+        setUpdateState('error');
+        setUpdateMessage(evt.message);
+        if (evt.message) showToast(evt.message);
+      }
+    });
     return () => {
       unsubWin();
       unsubMedia();
+      unsubUpdate();
     };
-  }, [desktopBridge, handleTogglePlay, handleNext, handlePrevious]);
+  }, [desktopBridge, handleTogglePlay, handleNext, handlePrevious, showToast]);
+
+  const handleCheckForUpdates = useCallback(
+    async (silent = false) => {
+      setUpdateState('checking');
+      setUpdateMessage(undefined);
+      const repoOverride = settings.updateRepo.trim() || undefined;
+      const result = await desktopBridge.checkForUpdates(repoOverride);
+      setUpdateInfo(result);
+      setUpdateState(result.status);
+      setUpdateMessage(result.message);
+      if (result.status === 'available' && result.latestVersion) {
+        showToast(`Cadence v${result.latestVersion} is available — click Update to install.`);
+      } else if (!silent) {
+        if (result.status === 'up-to-date') {
+          showToast(`Cadence is up to date (v${result.currentVersion}).`);
+        } else if (result.message) {
+          showToast(result.message);
+        }
+      }
+    },
+    [desktopBridge, settings.updateRepo, showToast],
+  );
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!updateInfo) return;
+    if (!isElectron || !updateInfo.asset) {
+      if (updateInfo.releaseUrl) {
+        await desktopBridge.openExternalUrl(updateInfo.releaseUrl);
+      }
+      if (!isElectron) {
+        showToast('Opened GitHub Releases. Auto-install runs inside the Windows desktop app.');
+      }
+      return;
+    }
+    setUpdateState('downloading');
+    setUpdatePercent(0);
+    setUpdateMessage(`Downloading ${updateInfo.asset.name}...`);
+    const res = await desktopBridge.downloadAndInstallUpdate(updateInfo.asset);
+    if (!res.ok) {
+      setUpdateState('error');
+      setUpdateMessage(res.error || 'Failed to download update.');
+      showToast(res.error || 'Update failed.');
+    } else if (res.mode === 'portable') {
+      setUpdateState('up-to-date');
+      showToast('New portable update downloaded and revealed in Explorer.');
+    } else {
+      setUpdateState('installing');
+      showToast('Launching installer to update Cadence automatically...');
+    }
+  }, [desktopBridge, isElectron, updateInfo, showToast]);
+
+  // Read version & auto-check GitHub Releases once on launch
+  useEffect(() => {
+    if (autoCheckedUpdatesRef.current) return;
+    autoCheckedUpdatesRef.current = true;
+    void desktopBridge.getAppVersion().then((info) => {
+      setAppVersion(info.version);
+      if (settings.autoCheckUpdates) {
+        void handleCheckForUpdates(true);
+      }
+    });
+  }, [desktopBridge, settings.autoCheckUpdates, handleCheckForUpdates]);
 
   // Desktop keyboard shortcuts (Space play/pause, Ctrl+K search)
   useEffect(() => {
@@ -1268,6 +1355,10 @@ export default function App() {
         onOpenAlbum={(id) => navigateTo('search', { type: 'album', id })}
         authSession={authSession}
         onOpenSignIn={() => setShowSignInModal(true)}
+        updateState={updateState}
+        updateInfo={updateInfo}
+        updatePercent={updatePercent}
+        onTriggerUpdate={() => void handleInstallUpdate()}
         isMaximized={isMaximized}
         onMinimize={() => {
           void desktopBridge.minimize();
@@ -1396,6 +1487,14 @@ export default function App() {
             <SettingsView
               settings={settings}
               isElectron={isElectron}
+              appVersion={appVersion}
+              updateState={updateState}
+              updateInfo={updateInfo}
+              updatePercent={updatePercent}
+              updateMessage={updateMessage}
+              onCheckForUpdates={() => void handleCheckForUpdates(false)}
+              onInstallUpdate={() => void handleInstallUpdate()}
+              onOpenExternalUrl={(url) => void desktopBridge.openExternalUrl(url)}
               authSession={authSession}
               onOpenSignIn={() => setShowSignInModal(true)}
               onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}

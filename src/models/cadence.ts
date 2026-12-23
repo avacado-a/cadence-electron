@@ -189,6 +189,8 @@ export interface CadenceSettings {
   connectRelayUrl: string;
   connectDeviceName: string;
   connectRoomCode: string;
+  updateRepo: string;
+  autoCheckUpdates: boolean;
   minimizeToTray: boolean;
   globalMediaKeys: boolean;
   taskbarControls: boolean;

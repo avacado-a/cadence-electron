@@ -11,11 +11,24 @@ import {
   shell,
   Tray,
 } from 'electron';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { Server } from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createCadenceApiApp } from '../server/apiApp';
+import { checkGithubReleaseUpdate } from '../server/githubUpdater';
+import {
+  DEFAULT_UPDATE_REPO,
+  isAllowedGithubDownloadUrl,
+  isAllowedGithubReleaseUrl,
+  isSafeInstallerFilename,
+  isValidGithubRepo,
+  type ReleaseAssetInfo,
+  type UpdateProgressEvent,
+} from '../src/utils/updateLogic';
 
 interface LocalAudioFile {
   id: string;
@@ -326,6 +339,129 @@ function registerLocalAudioProtocol() {
   });
 }
 
+function detectUpdateRepoFromConfig(): string {
+  const candidates = [
+    path.join(process.resourcesPath || '', 'app-update.yml'),
+    path.join(__dirname, '../app-update.yml'),
+  ];
+  for (const file of candidates) {
+    if (!file || !fs.existsSync(file)) continue;
+    try {
+      const content = fs.readFileSync(file, 'utf8');
+      const ownerMatch = content.match(/^owner:\s*['"]?([A-Za-z0-9_.-]+)['"]?\s*$/m);
+      const repoMatch = content.match(/^repo:\s*['"]?([A-Za-z0-9_.-]+)['"]?\s*$/m);
+      if (ownerMatch && repoMatch) {
+        const slug = `${ownerMatch[1]}/${repoMatch[1]}`;
+        if (isValidGithubRepo(slug)) return slug;
+      }
+    } catch {
+      // Ignore unreadable config
+    }
+  }
+  return DEFAULT_UPDATE_REPO;
+}
+
+function emitUpdateStatus(payload: UpdateProgressEvent): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('cadence:update-status', payload);
+  }
+}
+
+function downloadFileWithRedirects(
+  initialUrl: string,
+  destPath: string,
+  expectedSha256: string | undefined,
+  onProgress: (transferred: number, total: number) => void,
+  redirectCount = 0,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (redirectCount > 5) {
+      reject(new Error('Too many redirects while downloading update.'));
+      return;
+    }
+    if (!isAllowedGithubDownloadUrl(initialUrl)) {
+      reject(new Error('Update download URL was rejected by host security policy.'));
+      return;
+    }
+
+    const req = https.get(
+      initialUrl,
+      {
+        headers: {
+          'User-Agent': `Cadence-Desktop/${app.getVersion()}`,
+          Accept: 'application/octet-stream',
+        },
+        timeout: 30_000,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, initialUrl).toString();
+          downloadFileWithRedirects(nextUrl, destPath, expectedSha256, onProgress, redirectCount + 1)
+            .then(resolve)
+            .catch(reject);
+          return;
+        }
+        if (status !== 200) {
+          res.resume();
+          reject(new Error(`Download failed with HTTP ${status}.`));
+          return;
+        }
+
+        const totalBytes = parseInt(res.headers['content-length'] || '0', 10) || 0;
+        let transferredBytes = 0;
+        const hash = crypto.createHash('sha256');
+        const out = fs.createWriteStream(destPath);
+
+        res.on('data', (chunk: Buffer) => {
+          transferredBytes += chunk.length;
+          hash.update(chunk);
+          onProgress(transferredBytes, totalBytes);
+        });
+
+        res.on('error', (err) => {
+          out.destroy();
+          fs.rmSync(destPath, { force: true });
+          reject(err);
+        });
+
+        out.on('error', (err) => {
+          res.destroy();
+          fs.rmSync(destPath, { force: true });
+          reject(err);
+        });
+
+        out.on('finish', () => {
+          out.close(() => {
+            if (expectedSha256) {
+              const actual = hash.digest('hex').toLowerCase();
+              if (actual !== expectedSha256.toLowerCase()) {
+                fs.rmSync(destPath, { force: true });
+                reject(new Error('Downloaded update failed SHA-256 integrity verification.'));
+                return;
+              }
+            }
+            resolve();
+          });
+        });
+
+        res.pipe(out);
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Update download timed out.'));
+    });
+    req.on('error', (err) => {
+      fs.rmSync(destPath, { force: true });
+      reject(err);
+    });
+  });
+}
+
+let updateDownloadInFlight = false;
+
 function registerIpcHandlers() {
   ipcMain.handle('cadence:window-minimize', () => {
     mainWindow?.minimize();
@@ -460,6 +596,117 @@ function registerIpcHandlers() {
       );
     });
   });
+
+  // --- GitHub Releases Automatic Updater IPC ---
+  ipcMain.handle('cadence:get-app-version', () => ({
+    version: app.getVersion(),
+    repo: detectUpdateRepoFromConfig(),
+    isPackaged: app.isPackaged,
+    isPortable: Boolean(process.env.PORTABLE_EXECUTABLE_FILE),
+  }));
+
+  ipcMain.handle('cadence:check-for-updates', async (_event, customRepo?: unknown) => {
+    const repo =
+      typeof customRepo === 'string' && customRepo.trim()
+        ? customRepo.trim()
+        : detectUpdateRepoFromConfig();
+    return checkGithubReleaseUpdate({
+      repo,
+      currentVersion: app.getVersion(),
+      preferPortable: false, // Always prefer NSIS Setup installer for automatic in-place upgrade
+    });
+  });
+
+  ipcMain.handle('cadence:open-external-url', async (_event, rawUrl: unknown) => {
+    if (typeof rawUrl !== 'string' || !isAllowedGithubReleaseUrl(rawUrl)) {
+      return { ok: false };
+    }
+    await shell.openExternal(rawUrl);
+    return { ok: true };
+  });
+
+  ipcMain.handle(
+    'cadence:download-and-install-update',
+    async (_event, asset: ReleaseAssetInfo) => {
+      if (updateDownloadInFlight) {
+        return { ok: false, error: 'An update download is already in progress.' };
+      }
+      if (
+        !asset ||
+        typeof asset.name !== 'string' ||
+        typeof asset.downloadUrl !== 'string' ||
+        !isSafeInstallerFilename(asset.name) ||
+        !isAllowedGithubDownloadUrl(asset.downloadUrl)
+      ) {
+        return { ok: false, error: 'Invalid or untrusted update package.' };
+      }
+
+      updateDownloadInFlight = true;
+      const baseDir = path.resolve(app.getPath('temp'), 'cadence-updates');
+      fs.mkdirSync(baseDir, { recursive: true });
+      const safeName = path.basename(asset.name);
+      const destPath = path.resolve(baseDir, safeName);
+      if (!destPath.startsWith(baseDir + path.sep)) {
+        updateDownloadInFlight = false;
+        return { ok: false, error: 'Invalid destination path for update.' };
+      }
+
+      try {
+        emitUpdateStatus({ state: 'downloading', percent: 0, message: `Downloading ${safeName}...` });
+        let lastPct = -1;
+        await downloadFileWithRedirects(
+          asset.downloadUrl,
+          destPath,
+          asset.sha256,
+          (transferred, total) => {
+            const pct = total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 0;
+            if (pct !== lastPct) {
+              lastPct = pct;
+              emitUpdateStatus({
+                state: 'downloading',
+                percent: pct,
+                transferredBytes: transferred,
+                totalBytes: total,
+                message: `Downloading update (${pct}%)...`,
+              });
+            }
+          },
+        );
+
+        emitUpdateStatus({
+          state: 'installing',
+          percent: 100,
+          message:
+            asset.kind === 'installer'
+              ? 'Launching Cadence installer to upgrade in-place...'
+              : 'Update downloaded. Opening folder...',
+        });
+
+        if (asset.kind === 'installer') {
+          const child = spawn(destPath, ['--updated'], {
+            detached: true,
+            stdio: 'ignore',
+            shell: false,
+          });
+          child.unref();
+          setTimeout(() => {
+            isQuitting = true;
+            app.quit();
+          }, 450);
+          return { ok: true, mode: 'installer' as const };
+        }
+
+        shell.showItemInFolder(destPath);
+        return { ok: true, mode: 'portable' as const };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to download update.';
+        emitUpdateStatus({ state: 'error', message: msg });
+        return { ok: false, error: msg };
+      } finally {
+        updateDownloadInFlight = false;
+      }
+    },
+  );
 }
 
 function registerGlobalMediaKeys() {
