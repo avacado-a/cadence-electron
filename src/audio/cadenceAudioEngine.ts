@@ -287,7 +287,9 @@ export class CadenceWebAudioEngine {
                 this.pendingYtCommand = null;
                 if (autoPlay && this.activeSource === 'youtube-embed') {
                   this.ytPlayer?.unMute?.();
+                  this.ytPlayer?.setVolume(Math.round(this.volume * 100));
                   this.ytPlayer?.loadVideoById(videoId, startSeconds);
+                  this.ytPlayer?.playVideo();
                   this.scheduleYtWatchdog(videoId);
                 } else if (this.activeSource === 'youtube-embed') {
                   this.ytPlayer?.cueVideoById(videoId, startSeconds);
@@ -320,13 +322,15 @@ export class CadenceWebAudioEngine {
               }
             },
             onError: (event) => {
+              const errCode = event?.data ?? -1;
+              const ytErr = describeYtError(errCode);
+              console.error('[Cadence Audio] YT error:', errCode, ytErr, this.currentTrack?.id);
               if (this.activeSource !== 'youtube-embed') return;
               this.clearYtWatchdog();
               this.ytActuallyPlaying = false;
               this.isPlaying = false;
               this.onPlaybackStateChange?.(false);
               if (!this.currentTrack) return;
-              const ytErr = describeYtError(event?.data ?? -1);
               const extra =
                 this.lastStreamError && this.lastStreamError.toLowerCase().includes('bot')
                   ? ' YouTube requires verification or a signed-in Google account on this network.'
@@ -516,6 +520,7 @@ export class CadenceWebAudioEngine {
         this.ytPlayer.setPlaybackRate(settings.playbackSpeed);
         if (autoPlay) {
           this.ytPlayer.loadVideoById(track.id, startSeconds);
+          this.ytPlayer.playVideo();
           this.scheduleYtWatchdog(track.id);
         } else {
           this.ytPlayer.cueVideoById(track.id, startSeconds);
@@ -611,6 +616,12 @@ export class CadenceWebAudioEngine {
 
     if (!resolved.ok) {
       this.lastStreamError = resolved.reason;
+      console.warn(
+        '[Cadence Audio] Direct stream unavailable, falling back to YT embed:',
+        resolved.status,
+        resolved.reason,
+        track.id,
+      );
       // Seamless fallback to official YouTube Music iframe embed
       this.startYouTubeEmbed(track, this.isPlaying, settings, startSeconds);
       return;

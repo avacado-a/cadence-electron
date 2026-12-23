@@ -60,6 +60,10 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
+// Allow seamless desktop audio playback for async InnerTube streams,
+// global media keys, and cross-device Cadence Connect handoffs.
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
 const EXTERNAL_DEV_URL = process.env.ELECTRON_START_URL || '';
 
 let mainWindow: BrowserWindow | null = null;
@@ -210,9 +214,31 @@ async function createWindow() {
   });
 
   mainWindow.once('ready-to-show', () => {
+    mainWindow?.webContents.setAudioMuted(false);
     mainWindow?.show();
     updateWindowsTaskbarButtons();
   });
+
+  // Ensure YouTube IFrame embeds always receive a matching Referer header on Electron's local 127.0.0.1 origin
+  mainWindow.webContents.session.webRequest.onBeforeSendHeaders(
+    {
+      urls: [
+        'https://www.youtube.com/embed/*',
+        'https://www.youtube-nocookie.com/embed/*',
+      ],
+    },
+    (details, callback) => {
+      const requestHeaders = { ...details.requestHeaders };
+      if (!requestHeaders.Referer && !requestHeaders.referer) {
+        try {
+          requestHeaders.Referer = `${new URL(targetUrl).origin}/`;
+        } catch {
+          // ignore invalid URL
+        }
+      }
+      callback({ requestHeaders });
+    },
+  );
 
   mainWindow.on('maximize', () => {
     mainWindow?.webContents.send('cadence:window-state', { isMaximized: true });
