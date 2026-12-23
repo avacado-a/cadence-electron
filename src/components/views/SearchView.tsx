@@ -25,15 +25,6 @@ const FILTERS: { id: SearchFilter; label: string }[] = [
   { id: 'playlists', label: 'Playlists' },
 ];
 
-const SUGGESTED_SEARCHES = [
-  'The Weeknd',
-  'Daft Punk',
-  'Billie Eilish',
-  'Kendrick Lamar',
-  'Sabrina Carpenter',
-  'Lofi Beats',
-];
-
 export function SearchView({
   query,
   filter,
@@ -124,11 +115,10 @@ export function SearchView({
 
       {!query.trim() ? (
         <div className="space-y-4 pt-2">
-          <h2 className="text-sm font-semibold text-white/70">Trending &amp; Recent Searches</h2>
-          <div className="flex flex-wrap gap-2">
-            {Array.from(new Set([...recentSearches, ...SUGGESTED_SEARCHES]))
-              .slice(0, 10)
-              .map((term) => (
+          <h2 className="text-sm font-semibold text-white/70">Recent Searches</h2>
+          {recentSearches.length > 0 ? (
+            <div className="flex flex-wrap gap-2">
+              {recentSearches.slice(0, 10).map((term) => (
                 <button
                   key={term}
                   type="button"
@@ -139,7 +129,12 @@ export function SearchView({
                   <span>{term}</span>
                 </button>
               ))}
-          </div>
+            </div>
+          ) : (
+            <p className="text-xs text-white/45">
+              Your recent YouTube Music searches will appear here.
+            </p>
+          )}
         </div>
       ) : isLoading && totalCount === 0 ? (
         <div className="py-16 flex items-center justify-center gap-2.5 text-sm text-white/65">

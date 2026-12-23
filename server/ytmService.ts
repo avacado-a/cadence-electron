@@ -126,6 +126,311 @@ export function computeSapisidHash(
   return `SAPISIDHASH ${timestampSec}_${digest}`;
 }
 
+/**
+ * Matches upstream Cadence AuthStore.swift connectAccountKey formula so
+ * Windows, macOS, iOS, and Android join the exact same Connect relay room.
+ */
+export function computeConnectAccountKey(seed: string): string {
+  const normalized = seed.trim().toLowerCase();
+  if (!normalized) return '';
+  return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 32);
+}
+
+/**
+ * Strictly validates that an upstream audio stream URL points to HTTPS *.googlevideo.com
+ * to prevent open proxy / SSRF abuse.
+ */
+export function isAllowedAudioProxyUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host.endsWith('.googlevideo.com') && host.length > '.googlevideo.com'.length;
+  } catch {
+    return false;
+  }
+}
+
+export interface ResolvedAudioStream {
+  videoId: string;
+  url: string;
+  mimeType: string;
+  bitrate: number;
+  contentLength: number;
+  sourceClient: string;
+  userAgent: string;
+  expiresAtMs: number;
+}
+
+export type ResolveAudioStreamResult =
+  | { ok: true; stream: ResolvedAudioStream }
+  | { ok: false; status: string; reason: string };
+
+interface InnerTubeStreamClient {
+  name: string;
+  clientName: string;
+  clientVersion: string;
+  clientIdHeader: string;
+  userAgent: string;
+  osName: string;
+  osVersion: string;
+  deviceModel: string;
+  useAuth: boolean;
+}
+
+const STREAM_CLIENTS: InnerTubeStreamClient[] = [
+  {
+    name: 'IOS',
+    clientName: 'IOS',
+    clientVersion: '20.10.4',
+    clientIdHeader: '5',
+    userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X)',
+    osName: 'iPhone',
+    osVersion: '18.2.1.22D72',
+    deviceModel: 'iPhone16,2',
+    useAuth: false,
+  },
+  {
+    name: 'ANDROID_VR',
+    clientName: 'ANDROID_VR',
+    clientVersion: '1.60.19',
+    clientIdHeader: '28',
+    userAgent:
+      'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip',
+    osName: 'Android',
+    osVersion: '12L',
+    deviceModel: 'Quest 3',
+    useAuth: false,
+  },
+  {
+    name: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+    clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+    clientVersion: '2.0',
+    clientIdHeader: '85',
+    userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+    osName: 'SmartTV',
+    osVersion: '1.0',
+    deviceModel: 'SmartTV',
+    useAuth: true,
+  },
+  {
+    name: 'TVHTML5',
+    clientName: 'TVHTML5',
+    clientVersion: '7.20250101.00.00',
+    clientIdHeader: '7',
+    userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+    osName: 'SmartTV',
+    osVersion: '1.0',
+    deviceModel: 'SmartTV',
+    useAuth: true,
+  },
+  {
+    name: 'IOS_AUTH',
+    clientName: 'IOS',
+    clientVersion: '20.10.4',
+    clientIdHeader: '5',
+    userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X)',
+    osName: 'iPhone',
+    osVersion: '18.2.1.22D72',
+    deviceModel: 'iPhone16,2',
+    useAuth: true,
+  },
+];
+
+const streamCache = new Map<string, ResolvedAudioStream>();
+const STREAM_CACHE_MAX = 80;
+const STREAM_TTL_MS = 20 * 60 * 1000;
+
+function pickBestAudioFormat(adaptiveFormats: unknown[]): {
+  url: string;
+  mimeType: string;
+  bitrate: number;
+  contentLength: number;
+} | null {
+  const candidates: {
+    url: string;
+    mimeType: string;
+    bitrate: number;
+    contentLength: number;
+    isMp4: boolean;
+  }[] = [];
+
+  for (const raw of adaptiveFormats) {
+    const fmt = asDict(raw);
+    if (!fmt) continue;
+    const url = typeof fmt.url === 'string' ? fmt.url : '';
+    const mimeType = typeof fmt.mimeType === 'string' ? fmt.mimeType : '';
+    if (!url || !mimeType.startsWith('audio/')) continue;
+    if (!isAllowedAudioProxyUrl(url)) continue;
+
+    const isMp4 = mimeType.includes('audio/mp4');
+    const isWebm = mimeType.includes('audio/webm');
+    if (!isMp4 && !isWebm) continue;
+
+    const bitrate = typeof fmt.bitrate === 'number' ? fmt.bitrate : 0;
+    const contentLengthRaw = fmt.contentLength;
+    const contentLength =
+      typeof contentLengthRaw === 'string'
+        ? parseInt(contentLengthRaw, 10) || 0
+        : typeof contentLengthRaw === 'number'
+          ? contentLengthRaw
+          : 0;
+
+    candidates.push({ url, mimeType, bitrate, contentLength, isMp4 });
+  }
+
+  if (candidates.length === 0) return null;
+
+  // Prefer MP4/AAC for universal Electron/Chromium <audio> playback, then highest bitrate
+  candidates.sort((a, b) => {
+    if (a.isMp4 !== b.isMp4) return a.isMp4 ? -1 : 1;
+    return b.bitrate - a.bitrate;
+  });
+
+  const best = candidates[0];
+  return {
+    url: best.url,
+    mimeType: best.mimeType,
+    bitrate: best.bitrate,
+    contentLength: best.contentLength,
+  };
+}
+
+/**
+ * Port of upstream Cadence StreamResolver.swift:
+ * Resolves a direct googlevideo.com audio stream using InnerTube player clients
+ * (IOS -> ANDROID_VR -> TVHTML5_SIMPLY_EMBEDDED_PLAYER -> TVHTML5 -> IOS_AUTH).
+ */
+export async function resolveYtmAudioStream(
+  videoId: string,
+  auth?: YtmAuthContext | null,
+  forceRefresh = false,
+): Promise<ResolveAudioStreamResult> {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+    return { ok: false, status: 'INVALID_ID', reason: 'Invalid YouTube video ID.' };
+  }
+
+  const cacheKey = `${videoId}:${auth?.sapisid ? 'auth' : 'anon'}`;
+  if (!forceRefresh) {
+    const cached = streamCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > Date.now() + 30_000) {
+      return { ok: true, stream: cached };
+    }
+  }
+
+  let lastStatus = 'UNAVAILABLE';
+  let lastReason = 'No playable direct audio stream found for this track.';
+
+  for (const client of STREAM_CLIENTS) {
+    if (client.useAuth && (!auth?.cookie || !auth?.sapisid)) {
+      continue;
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'User-Agent': client.userAgent,
+      'X-YouTube-Client-Name': client.clientIdHeader,
+      'X-YouTube-Client-Version': client.clientVersion,
+    };
+    if (auth?.visitorData) {
+      headers['X-Goog-Visitor-Id'] = auth.visitorData;
+    }
+    if (client.useAuth && auth?.cookie && auth?.sapisid) {
+      headers.Cookie = auth.cookie;
+      headers.Authorization = computeSapisidHash(auth.sapisid, 'https://www.youtube.com');
+      headers['X-Goog-AuthUser'] = auth.authUser || '0';
+      headers.Origin = 'https://www.youtube.com';
+    }
+
+    const body = {
+      videoId,
+      contentCheckOk: true,
+      racyCheckOk: true,
+      context: {
+        client: {
+          clientName: client.clientName,
+          clientVersion: client.clientVersion,
+          osName: client.osName,
+          osVersion: client.osVersion,
+          deviceModel: client.deviceModel,
+          hl: 'en',
+          gl: 'US',
+        },
+      },
+    };
+
+    try {
+      const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!resp.ok) {
+        lastStatus = `HTTP_${resp.status}`;
+        lastReason = `YouTube player endpoint returned HTTP ${resp.status} for ${client.name}.`;
+        continue;
+      }
+
+      const json = (await resp.json()) as JsonDict;
+      const playability = asDict(json.playabilityStatus);
+      const status = typeof playability?.status === 'string' ? playability.status : 'UNKNOWN';
+      const reason = typeof playability?.reason === 'string' ? playability.reason : '';
+
+      if (status !== 'OK') {
+        lastStatus = status;
+        if (reason) lastReason = reason;
+        continue;
+      }
+
+      const streamingData = asDict(json.streamingData);
+      const adaptiveFormats = asArray(streamingData?.adaptiveFormats);
+      const formats = asArray(streamingData?.formats);
+      const best =
+        pickBestAudioFormat(adaptiveFormats) ??
+        pickBestAudioFormat(formats);
+
+      if (!best) {
+        lastStatus = 'NO_DIRECT_URL';
+        lastReason = `No direct audio URL returned by ${client.name}.`;
+        continue;
+      }
+
+      const expiresInSec =
+        typeof streamingData?.expiresInSeconds === 'string'
+          ? parseInt(streamingData.expiresInSeconds, 10) || 0
+          : typeof streamingData?.expiresInSeconds === 'number'
+            ? streamingData.expiresInSeconds
+            : 0;
+      const ttlMs =
+        expiresInSec > 120 ? Math.min(STREAM_TTL_MS, (expiresInSec - 60) * 1000) : STREAM_TTL_MS;
+
+      const stream: ResolvedAudioStream = {
+        videoId,
+        url: best.url,
+        mimeType: best.mimeType,
+        bitrate: best.bitrate,
+        contentLength: best.contentLength,
+        sourceClient: client.name,
+        userAgent: client.userAgent,
+        expiresAtMs: Date.now() + ttlMs,
+      };
+
+      if (streamCache.size >= STREAM_CACHE_MAX) {
+        const oldestKey = streamCache.keys().next().value;
+        if (oldestKey) streamCache.delete(oldestKey);
+      }
+      streamCache.set(cacheKey, stream);
+      return { ok: true, stream };
+    } catch (err) {
+      lastStatus = 'NETWORK_ERROR';
+      lastReason = err instanceof Error ? err.message : 'Failed to reach YouTube player endpoint.';
+    }
+  }
+
+  return { ok: false, status: lastStatus, reason: lastReason };
+}
+
 function asDict(val: unknown): JsonDict | null {
   return val && typeof val === 'object' && !Array.isArray(val) ? (val as JsonDict) : null;
 }

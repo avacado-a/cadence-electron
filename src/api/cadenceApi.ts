@@ -13,7 +13,25 @@ export interface AuthSessionState {
   accountName: string;
   accountHandle: string;
   accountAvatar: string;
+  connectAccountKey?: string;
+  connectIdentityLabel?: string;
 }
+
+export type StreamResolveResult =
+  | {
+      ok: true;
+      videoId: string;
+      mimeType: string;
+      bitrate: number;
+      contentLength: number;
+      sourceClient: string;
+      proxyUrl: string;
+    }
+  | {
+      ok: false;
+      status: string;
+      reason: string;
+    };
 
 export interface LiveBrowseItem {
   kind: 'song' | 'album' | 'playlist' | 'artist';
@@ -86,6 +104,8 @@ export async function signInWithYtmCookie(
     accountName?: string;
     accountHandle?: string;
     accountAvatar?: string;
+    connectAccountKey?: string;
+    connectIdentityLabel?: string;
     error?: string;
   };
   if (!resp.ok || !data.token) {
@@ -99,6 +119,8 @@ export async function signInWithYtmCookie(
       accountName: data.accountName || 'Google Account',
       accountHandle: data.accountHandle || '',
       accountAvatar: data.accountAvatar || '',
+      connectAccountKey: data.connectAccountKey || '',
+      connectIdentityLabel: data.connectIdentityLabel || data.accountHandle || data.accountName || '',
     },
   };
 }
@@ -183,4 +205,49 @@ export async function apiFetchSponsorBlock(videoId: string): Promise<SponsorSegm
   if (!resp.ok) return [];
   const data = (await resp.json()) as { segments?: SponsorSegment[] };
   return data.segments ?? [];
+}
+
+export async function apiResolveAudioStream(
+  videoId: string,
+  refresh = false,
+): Promise<StreamResolveResult> {
+  const qs = refresh ? '?refresh=1' : '';
+  try {
+    const resp = await fetch(`/api/ytm/stream/${encodeURIComponent(videoId)}${qs}`, {
+      headers: authHeaders(),
+    });
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      videoId?: string;
+      mimeType?: string;
+      bitrate?: number;
+      contentLength?: number;
+      sourceClient?: string;
+      proxyUrl?: string;
+      status?: string;
+      reason?: string;
+    };
+    if (!resp.ok || !data.ok || !data.proxyUrl) {
+      return {
+        ok: false,
+        status: data.status || `HTTP_${resp.status}`,
+        reason: data.reason || 'Direct audio stream unavailable for this track.',
+      };
+    }
+    return {
+      ok: true,
+      videoId: data.videoId || videoId,
+      mimeType: data.mimeType || 'audio/mp4',
+      bitrate: data.bitrate || 0,
+      contentLength: data.contentLength || 0,
+      sourceClient: data.sourceClient || 'InnerTube',
+      proxyUrl: data.proxyUrl,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 'NETWORK_ERROR',
+      reason: err instanceof Error ? err.message : 'Unable to reach local audio stream resolver.',
+    };
+  }
 }

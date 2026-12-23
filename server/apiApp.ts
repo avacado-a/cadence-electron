@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
+import { Readable } from 'node:stream';
 import {
+  computeConnectAccountKey,
   extractSapisid,
   fetchRealLyrics,
   fetchRealSponsorBlock,
@@ -13,12 +15,15 @@ import {
   fetchYtmLibrary,
   fetchYtmSearch,
   fetchYtmUpNext,
+  isAllowedAudioProxyUrl,
+  resolveYtmAudioStream,
   type YtmAuthContext,
 } from './ytmService';
 import type { SearchFilter } from '../src/models/cadence';
 
 const VALID_FILTERS = new Set<SearchFilter>(['all', 'songs', 'albums', 'artists', 'playlists']);
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
+const STRICT_YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const BROWSE_ID_RE = /^[A-Za-z0-9_-]{2,80}$/;
 
 export interface CadenceApiAppOptions {
@@ -56,6 +61,20 @@ export function createCadenceApiApp(options: CadenceApiAppOptions = {}): express
     res.json({ ok: true });
   });
 
+  function buildConnectIdentity(session: YtmAuthContext): {
+    connectAccountKey: string;
+    connectIdentityLabel: string;
+  } {
+    const seed =
+      session.accountHandle.trim().toLowerCase() ||
+      session.accountName.trim().toLowerCase() ||
+      session.sapisid;
+    return {
+      connectAccountKey: computeConnectAccountKey(seed),
+      connectIdentityLabel: session.accountHandle || session.accountName || 'Google Account',
+    };
+  }
+
   // --- Google / YouTube Music Auth Session API ---
   app.get('/api/auth/session', (req, res) => {
     const session = getSessionFromReq(req);
@@ -63,11 +82,14 @@ export function createCadenceApiApp(options: CadenceApiAppOptions = {}): express
       res.json({ isSignedIn: false });
       return;
     }
+    const connect = buildConnectIdentity(session);
     res.json({
       isSignedIn: true,
       accountName: session.accountName,
       accountHandle: session.accountHandle,
       accountAvatar: session.accountAvatar,
+      connectAccountKey: connect.connectAccountKey,
+      connectIdentityLabel: connect.connectIdentityLabel,
     });
   });
 
@@ -115,12 +137,15 @@ export function createCadenceApiApp(options: CadenceApiAppOptions = {}): express
     const token = crypto.randomBytes(32).toString('base64url');
     authSessions.set(token, draft);
 
+    const connect = buildConnectIdentity(draft);
     res.json({
       token,
       isSignedIn: true,
       accountName: draft.accountName,
       accountHandle: draft.accountHandle,
       accountAvatar: draft.accountAvatar,
+      connectAccountKey: connect.connectAccountKey,
+      connectIdentityLabel: connect.connectIdentityLabel,
     });
   });
 
@@ -196,6 +221,125 @@ export function createCadenceApiApp(options: CadenceApiAppOptions = {}): express
     const auth = getSessionFromReq(req);
     const tracks = await fetchYtmUpNext(videoId, auth);
     res.json({ tracks });
+  });
+
+  // --- Direct InnerTube Audio Stream Resolver & Safe Range Proxy ---
+  app.get('/api/ytm/stream/:videoId', async (req, res) => {
+    const videoId = req.params.videoId;
+    if (!STRICT_YT_ID_RE.test(videoId)) {
+      res.status(400).json({ ok: false, status: 'INVALID_ID', reason: 'Invalid YouTube video ID.' });
+      return;
+    }
+    const auth = getSessionFromReq(req);
+    const forceRefresh = req.query.refresh === '1';
+    const result = await resolveYtmAudioStream(videoId, auth, forceRefresh);
+    if (!result.ok) {
+      res.json({
+        ok: false,
+        status: result.status,
+        reason: result.reason,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      videoId: result.stream.videoId,
+      mimeType: result.stream.mimeType,
+      bitrate: result.stream.bitrate,
+      contentLength: result.stream.contentLength,
+      sourceClient: result.stream.sourceClient,
+      proxyUrl: `/api/ytm/audio-proxy/${encodeURIComponent(result.stream.videoId)}`,
+    });
+  });
+
+  app.get('/api/ytm/audio-proxy/:videoId', async (req, res) => {
+    const videoId = req.params.videoId;
+    if (!STRICT_YT_ID_RE.test(videoId)) {
+      res.status(400).json({ error: 'Invalid YouTube video ID.' });
+      return;
+    }
+
+    const auth = getSessionFromReq(req);
+    let resolved = await resolveYtmAudioStream(videoId, auth, false);
+    if (!resolved.ok) {
+      res.status(502).json({ error: resolved.reason, status: resolved.status });
+      return;
+    }
+
+    if (!isAllowedAudioProxyUrl(resolved.stream.url)) {
+      res.status(502).json({ error: 'Resolved audio URL rejected by host policy.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    const forwardHeaders: Record<string, string> = {
+      'User-Agent': resolved.stream.userAgent,
+      Accept: '*/*',
+    };
+    const range = req.header('range');
+    if (range && /^bytes=\d*-\d*$/.test(range.trim())) {
+      forwardHeaders.Range = range.trim();
+    }
+
+    try {
+      let upstream = await fetch(resolved.stream.url, {
+        headers: forwardHeaders,
+        signal: controller.signal,
+      });
+
+      // Refresh expired URL once if googlevideo returns 403/410
+      if ((upstream.status === 403 || upstream.status === 410) && !controller.signal.aborted) {
+        resolved = await resolveYtmAudioStream(videoId, auth, true);
+        if (resolved.ok && isAllowedAudioProxyUrl(resolved.stream.url)) {
+          upstream = await fetch(resolved.stream.url, {
+            headers: { ...forwardHeaders, 'User-Agent': resolved.stream.userAgent },
+            signal: controller.signal,
+          });
+        }
+      }
+
+      if (!upstream.ok && upstream.status !== 206) {
+        res.status(upstream.status === 416 ? 416 : 502).json({
+          error: `Upstream audio returned HTTP ${upstream.status}.`,
+        });
+        return;
+      }
+
+      res.status(upstream.status);
+      const copyHeaders = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
+      for (const h of copyHeaders) {
+        const val = upstream.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+      if (!upstream.headers.get('accept-ranges')) {
+        res.setHeader('Accept-Ranges', 'bytes');
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(502).end();
+        } else {
+          res.end();
+        }
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent && !controller.signal.aborted) {
+        res.status(502).json({ error: 'Audio stream connection failed.' });
+      }
+    }
   });
 
   // --- Real Synced Lyrics (LyricsPlus + LRCLIB) ---

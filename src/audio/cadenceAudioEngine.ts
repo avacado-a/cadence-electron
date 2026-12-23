@@ -1,5 +1,8 @@
+import { apiResolveAudioStream } from '../api/cadenceApi';
 import type { CadenceSettings, Track } from '../models/cadence';
 import { EQ_FREQUENCIES } from '../utils/cadenceLogic';
+
+export type PlaybackSource = 'none' | 'local' | 'innertube' | 'youtube-embed';
 
 interface YTPlayerInstance {
   loadVideoById: (videoId: string, startSeconds?: number) => void;
@@ -9,6 +12,8 @@ interface YTPlayerInstance {
   stopVideo: () => void;
   seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
   setVolume: (volume: number) => void;
+  unMute?: () => void;
+  isMuted?: () => boolean;
   setPlaybackRate: (rate: number) => void;
   getCurrentTime: () => number;
   getDuration: () => number;
@@ -27,7 +32,7 @@ interface YTGlobal {
       events?: {
         onReady?: () => void;
         onStateChange?: (event: { data: number }) => void;
-        onError?: () => void;
+        onError?: (event: { data: number }) => void;
       };
     },
   ) => YTPlayerInstance;
@@ -49,12 +54,32 @@ declare global {
 
 const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
+function describeYtError(code: number): string {
+  switch (code) {
+    case 2:
+      return 'Invalid YouTube track ID.';
+    case 5:
+      return 'HTML5 player error while decoding this track.';
+    case 100:
+      return 'Track was removed or marked private on YouTube Music.';
+    case 101:
+    case 150:
+      return 'YouTube embed disabled by rights holder for this track.';
+    case 153:
+      return 'YouTube rejected the embed referrer header (Error 153).';
+    default:
+      return `YouTube playback error (code ${code}).`;
+  }
+}
+
 /**
- * Dual-Mode Cadence Desktop Audio Engine:
- * 1. Real YouTube Music Full-Length Audio via Official YouTube IFrame Player API (`YT.Player`)
- *    for all YouTube Music videoIds (real songs, real duration, real seeking, real volume/speed).
- * 2. Real Local Audio File Playback (MP3/FLAC/WAV/OGG/M4A) routed through Web Audio API
- *    10-band BiquadFilterNode Equalizer, Bass Boost, Loudness Compressor, and FFT AnalyserNode.
+ * Real Dual-Path Cadence Desktop Audio Engine:
+ * 1. Direct InnerTube Audio Stream (`IOS` -> `ANDROID_VR` -> `TVHTML5_SIMPLY_EMBEDDED_PLAYER` ->
+ *    `TVHTML5` -> `IOS_AUTH`) proxied with Range seeking through `/api/ytm/audio-proxy/:videoId`
+ *    into the Web Audio API 10-band BiquadFilter EQ, Bass Boost, Compressor, and 32-band FFT Analyser.
+ * 2. Local Audio File Playback (MP3/FLAC/WAV/OGG/M4A) routed through the exact same Web Audio DSP chain.
+ * 3. Official YouTube IFrame Player API (`YT.Player`) for Video Mode or automatic fallback when
+ *    direct stream resolution is unavailable. Never advances fake playback time when audio is not playing.
  */
 export class CadenceWebAudioEngine {
   private ctx: AudioContext | null = null;
@@ -67,6 +92,7 @@ export class CadenceWebAudioEngine {
 
   private audioEl: HTMLAudioElement | null = null;
   private mediaSource: MediaElementAudioSourceNode | null = null;
+  private audioElEventsBound = false;
 
   private ytPlayer: YTPlayerInstance | null = null;
   private ytReady = false;
@@ -74,17 +100,25 @@ export class CadenceWebAudioEngine {
   private pendingYtCommand: { videoId: string; autoPlay: boolean; startSeconds?: number } | null = null;
   private ytRetryCount = 0;
   private ytWatchdogTimer: number | null = null;
+
+  private activeSource: PlaybackSource = 'none';
+  private videoMode = false;
+  private loadGeneration = 0;
+  private lastStreamError: string | null = null;
+
   private onPlaybackStateChange?: (playing: boolean) => void;
   private onTrackEnded?: () => void;
   private onPlaybackError?: (message: string) => void;
+  private onSourceChange?: (source: PlaybackSource) => void;
 
   private currentTrack: Track | null = null;
+  private lastSettings: CadenceSettings | null = null;
   private isPlaying = false;
+  private ytActuallyPlaying = false;
   private volume = 0.82;
   private playbackSpeed = 1.0;
 
-  private virtualPositionMs = 0;
-  private lastTickTime = 0;
+  private savedPositionMs = 0;
   private freqBins = new Uint8Array(128);
   private smoothedBands = new Float32Array(32);
 
@@ -92,10 +126,23 @@ export class CadenceWebAudioEngine {
     onPlaybackStateChange?: (playing: boolean) => void;
     onTrackEnded?: () => void;
     onPlaybackError?: (message: string) => void;
+    onSourceChange?: (source: PlaybackSource) => void;
   }): void {
     this.onPlaybackStateChange = cbs.onPlaybackStateChange;
     this.onTrackEnded = cbs.onTrackEnded;
     this.onPlaybackError = cbs.onPlaybackError;
+    this.onSourceChange = cbs.onSourceChange;
+  }
+
+  public getPlaybackSource(): PlaybackSource {
+    return this.activeSource;
+  }
+
+  private setActiveSource(source: PlaybackSource): void {
+    if (this.activeSource !== source) {
+      this.activeSource = source;
+      this.onSourceChange?.(source);
+    }
   }
 
   private clearYtWatchdog(): void {
@@ -105,37 +152,103 @@ export class CadenceWebAudioEngine {
     }
   }
 
-  // Matches upstream v14: 25s timeout watchdog with retry chain and cold-start buffering nudge
   private scheduleYtWatchdog(videoId: string): void {
     this.clearYtWatchdog();
     if (typeof window === 'undefined') return;
     this.ytWatchdogTimer = window.setTimeout(() => {
-      if (!this.isPlaying || !this.currentTrack || this.currentTrack.id !== videoId) return;
+      if (this.activeSource !== 'youtube-embed') return;
+      if (!this.currentTrack || this.currentTrack.id !== videoId) return;
       if (!this.ytReady || !this.ytPlayer) return;
       try {
         const state = this.ytPlayer.getPlayerState();
         // 1 = PLAYING
         if (state === 1) return;
-        if (this.ytRetryCount < 2) {
+        if (this.ytRetryCount < 1 && this.isPlaying) {
           this.ytRetryCount += 1;
-          const resumeSec = Math.max(0, Math.floor(this.virtualPositionMs / 1000));
-          // Retry nudge on cold-start/buffering stall (upstream v11/v14)
+          const resumeSec = Math.max(0, Math.floor(this.savedPositionMs / 1000));
           this.ytPlayer.loadVideoById(videoId, resumeSec);
+          this.ytPlayer.unMute?.();
           this.ytPlayer.playVideo();
           this.scheduleYtWatchdog(videoId);
         } else {
+          this.ytActuallyPlaying = false;
+          this.isPlaying = false;
+          this.onPlaybackStateChange?.(false);
+          const detail = this.lastStreamError ? ` (${this.lastStreamError})` : '';
           this.onPlaybackError?.(
-            'YouTube stream timed out on this track. Check your connection or try the next song.',
+            `Unable to play "${this.currentTrack.title}" right now${detail}. Sign in with Google or try playing in the desktop app.`,
           );
         }
       } catch {
-        // Ignore transient iframe error
+        this.ytActuallyPlaying = false;
+        this.isPlaying = false;
+        this.onPlaybackStateChange?.(false);
       }
-    }, 25_000);
+    }, 18_000);
   }
 
   private isYouTubeTrack(track: Track | null): boolean {
     return Boolean(track && !track.localFileUrl && YOUTUBE_ID_RE.test(track.id));
+  }
+
+  private ensureAudioElement(): HTMLAudioElement {
+    if (!this.audioEl) {
+      this.audioEl = new Audio();
+      this.audioEl.preload = 'auto';
+      this.audioEl.crossOrigin = 'anonymous';
+    }
+    if (!this.audioElEventsBound) {
+      this.audioElEventsBound = true;
+      this.audioEl.addEventListener('playing', () => {
+        if (this.activeSource !== 'local' && this.activeSource !== 'innertube') return;
+        this.isPlaying = true;
+        this.onPlaybackStateChange?.(true);
+      });
+      this.audioEl.addEventListener('pause', () => {
+        if (this.activeSource !== 'local' && this.activeSource !== 'innertube') return;
+        if (this.audioEl && !this.audioEl.ended) {
+          this.isPlaying = false;
+          this.onPlaybackStateChange?.(false);
+        }
+      });
+      this.audioEl.addEventListener('ended', () => {
+        if (this.activeSource !== 'local' && this.activeSource !== 'innertube') return;
+        this.isPlaying = false;
+        this.onTrackEnded?.();
+      });
+      this.audioEl.addEventListener('timeupdate', () => {
+        if (
+          this.audioEl &&
+          (this.activeSource === 'local' || this.activeSource === 'innertube') &&
+          Number.isFinite(this.audioEl.currentTime)
+        ) {
+          this.savedPositionMs = Math.floor(this.audioEl.currentTime * 1000);
+        }
+      });
+      this.audioEl.addEventListener('error', () => {
+        if (this.activeSource === 'innertube' && this.currentTrack && this.lastSettings) {
+          const resumeSec = Math.max(0, this.savedPositionMs / 1000);
+          this.lastStreamError = 'Direct audio stream ended or was blocked';
+          this.startYouTubeEmbed(this.currentTrack, this.isPlaying, this.lastSettings, resumeSec);
+        } else if (this.activeSource === 'local' && this.currentTrack) {
+          this.isPlaying = false;
+          this.onPlaybackStateChange?.(false);
+          this.onPlaybackError?.(`Could not decode local file "${this.currentTrack.title}".`);
+        }
+      });
+    }
+    return this.audioEl;
+  }
+
+  private attachAudioElementToWebAudio(el: HTMLAudioElement): void {
+    if (this.ensureWebAudioGraph() && this.ctx && this.inputBus && !this.mediaSource) {
+      try {
+        this.mediaSource = this.ctx.createMediaElementSource(el);
+        this.mediaSource.connect(this.inputBus);
+      } catch {
+        // Ignore duplicate attach
+      }
+    }
   }
 
   public initYouTubePlayer(hostElementId = 'cadence-yt-player-host'): void {
@@ -158,61 +271,67 @@ export class CadenceWebAudioEngine {
             playsinline: 1,
             rel: 0,
             origin: window.location.origin,
+            widget_referrer: window.location.href,
           },
           events: {
             onReady: () => {
               this.ytReady = true;
-              this.ytPlayer?.setVolume(Math.round(this.volume * 100));
+              try {
+                if (this.volume > 0) this.ytPlayer?.unMute?.();
+                this.ytPlayer?.setVolume(Math.round(this.volume * 100));
+              } catch {
+                // Ignore
+              }
               if (this.pendingYtCommand) {
                 const { videoId, autoPlay, startSeconds = 0 } = this.pendingYtCommand;
                 this.pendingYtCommand = null;
-                if (autoPlay) {
+                if (autoPlay && this.activeSource === 'youtube-embed') {
+                  this.ytPlayer?.unMute?.();
                   this.ytPlayer?.loadVideoById(videoId, startSeconds);
                   this.scheduleYtWatchdog(videoId);
-                } else {
+                } else if (this.activeSource === 'youtube-embed') {
                   this.ytPlayer?.cueVideoById(videoId, startSeconds);
                 }
               }
             },
             onStateChange: (event) => {
+              if (this.activeSource !== 'youtube-embed') return;
               if (!this.isYouTubeTrack(this.currentTrack)) return;
               if (event.data === 1) {
                 this.ytRetryCount = 0;
                 this.clearYtWatchdog();
+                this.ytActuallyPlaying = true;
                 this.isPlaying = true;
                 this.onPlaybackStateChange?.(true);
               } else if (event.data === 2) {
                 this.clearYtWatchdog();
+                this.ytActuallyPlaying = false;
                 this.isPlaying = false;
                 this.onPlaybackStateChange?.(false);
               } else if (event.data === 0) {
                 this.clearYtWatchdog();
+                this.ytActuallyPlaying = false;
                 this.isPlaying = false;
                 this.onTrackEnded?.();
               } else if (event.data === 3 && this.currentTrack && this.isPlaying) {
-                // Buffering: arm stall watchdog if not already running
                 if (this.ytWatchdogTimer === null) {
                   this.scheduleYtWatchdog(this.currentTrack.id);
                 }
               }
             },
-            onError: () => {
+            onError: (event) => {
+              if (this.activeSource !== 'youtube-embed') return;
               this.clearYtWatchdog();
+              this.ytActuallyPlaying = false;
+              this.isPlaying = false;
+              this.onPlaybackStateChange?.(false);
               if (!this.currentTrack) return;
-              if (this.ytRetryCount < 1 && this.isPlaying && this.ytPlayer) {
-                this.ytRetryCount += 1;
-                const resumeSec = Math.max(0, Math.floor(this.virtualPositionMs / 1000));
-                try {
-                  this.ytPlayer.loadVideoById(this.currentTrack.id, resumeSec);
-                  this.scheduleYtWatchdog(this.currentTrack.id);
-                  return;
-                } catch {
-                  // fall through to callback
-                }
-              }
-              this.onPlaybackError?.(
-                `Unable to stream "${this.currentTrack.title}" via YouTube embed. Skipping or try another version.`,
-              );
+              const ytErr = describeYtError(event?.data ?? -1);
+              const extra =
+                this.lastStreamError && this.lastStreamError.toLowerCase().includes('bot')
+                  ? ' YouTube requires verification or a signed-in Google account on this network.'
+                  : '';
+              this.onPlaybackError?.(`Cannot play "${this.currentTrack.title}": ${ytErr}${extra}`);
             },
           },
         });
@@ -250,7 +369,8 @@ export class CadenceWebAudioEngine {
     }
 
     const AudioCtx =
-      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return false;
 
     try {
@@ -263,7 +383,8 @@ export class CadenceWebAudioEngine {
 
       const filters: BiquadFilterNode[] = EQ_FREQUENCIES.map((freq, idx) => {
         const node = ctx.createBiquadFilter();
-        node.type = idx === 0 ? 'lowshelf' : idx === EQ_FREQUENCIES.length - 1 ? 'highshelf' : 'peaking';
+        node.type =
+          idx === 0 ? 'lowshelf' : idx === EQ_FREQUENCIES.length - 1 ? 'highshelf' : 'peaking';
         node.frequency.value = freq;
         node.Q.value = 1.25;
         node.gain.value = 0;
@@ -313,6 +434,7 @@ export class CadenceWebAudioEngine {
   }
 
   public applySettings(settings: CadenceSettings): void {
+    this.lastSettings = settings;
     this.playbackSpeed = settings.playbackSpeed;
     if (this.audioEl) {
       this.audioEl.playbackRate = settings.playbackSpeed;
@@ -347,12 +469,64 @@ export class CadenceWebAudioEngine {
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.02);
     }
+    if (this.audioEl) {
+      this.audioEl.volume = 1.0; // Master GainNode controls level when routed through Web Audio
+      if (!this.mediaSource) {
+        this.audioEl.volume = this.volume;
+      }
+    }
     if (this.ytReady && this.ytPlayer) {
       try {
+        if (this.volume > 0) this.ytPlayer.unMute?.();
         this.ytPlayer.setVolume(Math.round(this.volume * 100));
       } catch {
         // Ignore
       }
+    }
+  }
+
+  public setVideoMode(enabled: boolean): void {
+    if (this.videoMode === enabled) return;
+    this.videoMode = enabled;
+    if (!this.currentTrack || !this.isYouTubeTrack(this.currentTrack) || !this.lastSettings) return;
+    const posSec = Math.max(0, this.getPositionMs() / 1000);
+    const shouldPlay = this.isPlaying;
+    if (enabled && this.activeSource !== 'youtube-embed') {
+      if (this.audioEl) this.audioEl.pause();
+      this.startYouTubeEmbed(this.currentTrack, shouldPlay, this.lastSettings, posSec);
+    } else if (!enabled && this.activeSource === 'youtube-embed') {
+      this.loadTrack(this.currentTrack, shouldPlay, this.lastSettings, posSec);
+    }
+  }
+
+  private startYouTubeEmbed(
+    track: Track,
+    autoPlay: boolean,
+    settings: CadenceSettings,
+    startSeconds: number,
+  ): void {
+    this.setActiveSource('youtube-embed');
+    this.ytActuallyPlaying = false;
+    this.initYouTubePlayer();
+
+    if (this.ytReady && this.ytPlayer) {
+      try {
+        if (this.volume > 0) this.ytPlayer.unMute?.();
+        this.ytPlayer.setVolume(Math.round(this.volume * 100));
+        this.ytPlayer.setPlaybackRate(settings.playbackSpeed);
+        if (autoPlay) {
+          this.ytPlayer.loadVideoById(track.id, startSeconds);
+          this.scheduleYtWatchdog(track.id);
+        } else {
+          this.ytPlayer.cueVideoById(track.id, startSeconds);
+        }
+      } catch {
+        this.isPlaying = false;
+        this.onPlaybackStateChange?.(false);
+        this.onPlaybackError?.(`Unable to initialize YouTube player for "${track.title}".`);
+      }
+    } else {
+      this.pendingYtCommand = { videoId: track.id, autoPlay, startSeconds };
     }
   }
 
@@ -362,13 +536,17 @@ export class CadenceWebAudioEngine {
     settings: CadenceSettings,
     startSeconds = 0,
   ): void {
+    const gen = ++this.loadGeneration;
     this.clearYtWatchdog();
     this.ytRetryCount = 0;
+    this.ytActuallyPlaying = false;
+    this.lastStreamError = null;
+    this.lastSettings = settings;
 
     if (this.audioEl) {
       this.audioEl.pause();
     }
-    if (this.ytReady && this.ytPlayer && !this.isYouTubeTrack(track)) {
+    if (this.ytReady && this.ytPlayer) {
       try {
         this.ytPlayer.pauseVideo();
       } catch {
@@ -378,91 +556,152 @@ export class CadenceWebAudioEngine {
 
     const safeStartSec = Math.max(0, Number.isFinite(startSeconds) ? startSeconds : 0);
     this.currentTrack = track;
-    this.virtualPositionMs = Math.floor(safeStartSec * 1000);
-    this.lastTickTime = performance.now();
+    this.savedPositionMs = Math.floor(safeStartSec * 1000);
     this.isPlaying = autoPlay;
 
     if (track.localFileUrl) {
-      if (!this.audioEl) {
-        this.audioEl = new Audio();
-        this.audioEl.crossOrigin = 'anonymous';
-        this.audioEl.addEventListener('ended', () => {
-          this.isPlaying = false;
-          this.onTrackEnded?.();
-        });
-      }
-      this.audioEl.src = track.localFileUrl;
-      this.audioEl.currentTime = safeStartSec;
-      this.audioEl.playbackRate = settings.playbackSpeed;
-      if (this.ensureWebAudioGraph() && this.ctx && this.inputBus && !this.mediaSource) {
-        try {
-          this.mediaSource = this.ctx.createMediaElementSource(this.audioEl);
-          this.mediaSource.connect(this.inputBus);
-        } catch {
-          // Ignore duplicate attach
-        }
-      }
+      this.setActiveSource('local');
+      const el = this.ensureAudioElement();
+      el.src = track.localFileUrl;
+      el.currentTime = safeStartSec;
+      el.playbackRate = settings.playbackSpeed;
+      this.attachAudioElementToWebAudio(el);
       this.applySettings(settings);
       if (autoPlay) {
-        void this.audioEl.play().catch(() => {});
+        void el.play().catch(() => {
+          this.isPlaying = false;
+          this.onPlaybackStateChange?.(false);
+        });
       }
       return;
     }
 
     if (this.isYouTubeTrack(track)) {
-      this.initYouTubePlayer();
-      if (this.ytReady && this.ytPlayer) {
-        try {
-          this.ytPlayer.setVolume(Math.round(this.volume * 100));
-          if (autoPlay) {
-            this.ytPlayer.loadVideoById(track.id, safeStartSec);
-            this.scheduleYtWatchdog(track.id);
-          } else {
-            this.ytPlayer.cueVideoById(track.id, safeStartSec);
-          }
-          this.ytPlayer.setPlaybackRate(settings.playbackSpeed);
-        } catch {
-          // Fallback to timer if iframe blocked
-        }
-      } else {
-        this.pendingYtCommand = { videoId: track.id, autoPlay, startSeconds: safeStartSec };
+      if (this.videoMode) {
+        this.startYouTubeEmbed(track, autoPlay, settings, safeStartSec);
+        return;
+      }
+
+      if (!autoPlay) {
+        // Cued on cold start: prepare YT embed silently; resolve direct stream when user hits Play
+        this.setActiveSource('none');
+        this.pendingYtCommand = null;
+        return;
+      }
+
+      // Primary Song Mode path: resolve direct InnerTube stream -> Web Audio 10-band EQ + FFT Pulse Halo
+      this.setActiveSource('innertube');
+      this.ensureWebAudioGraph();
+      void this.resolveAndPlayDirectStream(gen, track, settings, safeStartSec);
+    } else {
+      this.setActiveSource('none');
+      this.isPlaying = false;
+      this.onPlaybackStateChange?.(false);
+    }
+  }
+
+  private async resolveAndPlayDirectStream(
+    gen: number,
+    track: Track,
+    settings: CadenceSettings,
+    startSeconds: number,
+  ): Promise<void> {
+    const resolved = await apiResolveAudioStream(track.id);
+    if (gen !== this.loadGeneration || this.currentTrack?.id !== track.id) return;
+
+    if (!resolved.ok) {
+      this.lastStreamError = resolved.reason;
+      // Seamless fallback to official YouTube Music iframe embed
+      this.startYouTubeEmbed(track, this.isPlaying, settings, startSeconds);
+      return;
+    }
+
+    const el = this.ensureAudioElement();
+    this.setActiveSource('innertube');
+    el.src = resolved.proxyUrl;
+    el.playbackRate = settings.playbackSpeed;
+    this.attachAudioElementToWebAudio(el);
+    this.applySettings(settings);
+    this.setVolume(this.volume);
+
+    const startAt = () => {
+      if (startSeconds > 0 && Number.isFinite(el.duration) && startSeconds < el.duration) {
+        el.currentTime = startSeconds;
+      }
+    };
+    if (el.readyState >= 1) {
+      startAt();
+    } else {
+      el.addEventListener('loadedmetadata', startAt, { once: true });
+    }
+
+    if (this.isPlaying) {
+      try {
+        await el.play();
+      } catch (err) {
+        if (gen !== this.loadGeneration) return;
+        const msg = err instanceof Error ? err.message : 'Playback blocked by browser.';
+        this.lastStreamError = msg;
+        this.startYouTubeEmbed(track, true, settings, startSeconds);
       }
     }
   }
 
   public play(settings: CadenceSettings): void {
     if (!this.currentTrack) return;
+    this.lastSettings = settings;
     this.applySettings(settings);
     this.isPlaying = true;
-    this.lastTickTime = performance.now();
 
-    if (this.currentTrack.localFileUrl && this.audioEl) {
+    if (this.currentTrack.localFileUrl && this.audioEl && this.activeSource === 'local') {
       this.ensureWebAudioGraph();
-      void this.audioEl.play().catch(() => {});
+      void this.audioEl.play().catch(() => {
+        this.isPlaying = false;
+        this.onPlaybackStateChange?.(false);
+      });
+      return;
+    }
+
+    if (this.activeSource === 'innertube' && this.audioEl && this.audioEl.src) {
+      this.ensureWebAudioGraph();
+      void this.audioEl.play().catch(() => {
+        if (this.currentTrack) {
+          this.startYouTubeEmbed(
+            this.currentTrack,
+            true,
+            settings,
+            Math.max(0, this.savedPositionMs / 1000),
+          );
+        }
+      });
       return;
     }
 
     if (this.isYouTubeTrack(this.currentTrack)) {
-      this.initYouTubePlayer();
-      if (this.ytReady && this.ytPlayer) {
+      if (this.activeSource === 'youtube-embed' && this.ytReady && this.ytPlayer) {
         try {
+          if (this.volume > 0) this.ytPlayer.unMute?.();
+          this.ytPlayer.setVolume(Math.round(this.volume * 100));
           this.ytPlayer.playVideo();
           this.scheduleYtWatchdog(this.currentTrack.id);
         } catch {
-          // Fallback timer continues
+          this.isPlaying = false;
+          this.onPlaybackStateChange?.(false);
         }
       } else {
-        this.pendingYtCommand = {
-          videoId: this.currentTrack.id,
-          autoPlay: true,
-          startSeconds: Math.max(0, Math.floor(this.virtualPositionMs / 1000)),
-        };
+        this.loadTrack(
+          this.currentTrack,
+          true,
+          settings,
+          Math.max(0, this.savedPositionMs / 1000),
+        );
       }
     }
   }
 
   public pause(): void {
     this.isPlaying = false;
+    this.ytActuallyPlaying = false;
     this.clearYtWatchdog();
     if (this.audioEl) {
       this.audioEl.pause();
@@ -480,14 +719,17 @@ export class CadenceWebAudioEngine {
     if (!this.currentTrack) return;
     const maxDur = this.getDurationMs() || this.currentTrack.durationMs;
     const clamped = Math.max(0, Math.min(maxDur, ms));
-    this.virtualPositionMs = clamped;
-    this.lastTickTime = performance.now();
+    this.savedPositionMs = clamped;
 
-    if (this.currentTrack.localFileUrl && this.audioEl) {
+    if (
+      (this.activeSource === 'local' || this.activeSource === 'innertube') &&
+      this.audioEl &&
+      this.audioEl.src
+    ) {
       this.audioEl.currentTime = clamped / 1000;
       return;
     }
-    if (this.isYouTubeTrack(this.currentTrack) && this.ytReady && this.ytPlayer) {
+    if (this.activeSource === 'youtube-embed' && this.ytReady && this.ytPlayer) {
       try {
         this.ytPlayer.seekTo(clamped / 1000, true);
       } catch {
@@ -498,44 +740,42 @@ export class CadenceWebAudioEngine {
 
   public getPositionMs(): number {
     if (!this.currentTrack) return 0;
-    if (this.currentTrack.localFileUrl && this.audioEl && Number.isFinite(this.audioEl.currentTime)) {
-      return Math.floor(this.audioEl.currentTime * 1000);
+    if (
+      (this.activeSource === 'local' || this.activeSource === 'innertube') &&
+      this.audioEl &&
+      Number.isFinite(this.audioEl.currentTime) &&
+      this.audioEl.src
+    ) {
+      this.savedPositionMs = Math.floor(this.audioEl.currentTime * 1000);
+      return this.savedPositionMs;
     }
-    if (this.isYouTubeTrack(this.currentTrack) && this.ytReady && this.ytPlayer) {
+    if (this.activeSource === 'youtube-embed' && this.ytReady && this.ytPlayer) {
       try {
         const ytTime = this.ytPlayer.getCurrentTime();
         const ytState = this.ytPlayer.getPlayerState();
         if (Number.isFinite(ytTime) && (ytState === 1 || ytState === 2 || ytTime > 0)) {
-          this.virtualPositionMs = Math.floor(ytTime * 1000);
-          return this.virtualPositionMs;
+          this.savedPositionMs = Math.floor(ytTime * 1000);
+          return this.savedPositionMs;
         }
       } catch {
-        // Fallback below
+        // Do not fabricate advancing time
       }
     }
-    if (this.isPlaying) {
-      const now = performance.now();
-      const delta = (now - this.lastTickTime) * this.playbackSpeed;
-      this.lastTickTime = now;
-      this.virtualPositionMs = Math.min(
-        this.getDurationMs(),
-        this.virtualPositionMs + delta,
-      );
-    }
-    return Math.floor(this.virtualPositionMs);
+    // Honest position: never advance a fake clock when nothing is actually playing
+    return Math.floor(this.savedPositionMs);
   }
 
   public getDurationMs(): number {
     if (!this.currentTrack) return 0;
     if (
-      this.currentTrack.localFileUrl &&
+      (this.activeSource === 'local' || this.activeSource === 'innertube') &&
       this.audioEl &&
       Number.isFinite(this.audioEl.duration) &&
       this.audioEl.duration > 0
     ) {
       return Math.floor(this.audioEl.duration * 1000);
     }
-    if (this.isYouTubeTrack(this.currentTrack) && this.ytReady && this.ytPlayer) {
+    if (this.activeSource === 'youtube-embed' && this.ytReady && this.ytPlayer) {
       try {
         const ytDur = this.ytPlayer.getDuration();
         if (Number.isFinite(ytDur) && ytDur > 1) {
@@ -551,7 +791,7 @@ export class CadenceWebAudioEngine {
   public getSpectrumFrame(nowSec: number): { bands: Float32Array; beat: number } {
     let realSignal = false;
     if (
-      this.currentTrack?.localFileUrl &&
+      (this.activeSource === 'local' || this.activeSource === 'innertube') &&
       this.analyser &&
       this.isPlaying &&
       this.ctx?.state === 'running'
@@ -559,7 +799,7 @@ export class CadenceWebAudioEngine {
       this.analyser.getByteFrequencyData(this.freqBins);
       let sum = 0;
       for (let i = 0; i < 32; i++) sum += this.freqBins[i];
-      if (sum > 24) {
+      if (sum > 12) {
         realSignal = true;
         for (let i = 0; i < 32; i++) {
           const binIdx = Math.min(this.freqBins.length - 1, Math.floor(i * 2.2));
@@ -570,27 +810,34 @@ export class CadenceWebAudioEngine {
     }
 
     if (!realSignal) {
+      // Only animate pulse when YouTube iframe genuinely reports PLAYING (cross-origin PCM is inaccessible)
+      const animateActive = this.activeSource === 'youtube-embed' && this.ytActuallyPlaying;
       const bpm = 116;
       const beatPhase = (nowSec * (bpm / 60)) % 1;
-      const kickEnv = this.isPlaying ? Math.exp(-beatPhase * 5.2) : 0.04;
+      const kickEnv = animateActive ? Math.exp(-beatPhase * 5.2) : 0.02;
       for (let i = 0; i < 32; i++) {
-        const wave = this.isPlaying
-          ? 0.16 +
-            kickEnv * (i < 8 ? 0.56 : 0.24) +
-            Math.max(0, Math.sin(nowSec * (2.6 + i * 0.27) + i * 0.65)) * 0.32
-          : 0.05 + Math.sin(nowSec * 1.1 + i * 0.4) * 0.025;
+        const wave = animateActive
+          ? 0.14 +
+            kickEnv * (i < 8 ? 0.5 : 0.22) +
+            Math.max(0, Math.sin(nowSec * (2.6 + i * 0.27) + i * 0.65)) * 0.28
+          : 0.04 + Math.sin(nowSec * 1.1 + i * 0.4) * 0.015;
         this.smoothedBands[i] = this.smoothedBands[i] * 0.72 + Math.min(1, wave) * 0.28;
       }
     }
 
     const beat = Math.min(
       1,
-      (this.smoothedBands[0] + this.smoothedBands[1] + this.smoothedBands[2] + this.smoothedBands[3]) / 3.4,
+      (this.smoothedBands[0] +
+        this.smoothedBands[1] +
+        this.smoothedBands[2] +
+        this.smoothedBands[3]) /
+        3.4,
     );
     return { bands: this.smoothedBands, beat };
   }
 
   public destroy(): void {
+    this.loadGeneration += 1;
     this.clearYtWatchdog();
     if (this.audioEl) {
       this.audioEl.pause();

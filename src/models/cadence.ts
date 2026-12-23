@@ -130,11 +130,15 @@ export interface Playlist {
 export interface ConnectDevice {
   deviceId: string;
   deviceName: string;
-  platform: 'windows' | 'macos' | 'android' | 'ios';
+  platform: 'windows' | 'macos' | 'android' | 'ios' | string;
   isCurrentDevice: boolean;
   isOnline: boolean;
   isActiveTarget: boolean;
-  batteryPercent?: number;
+  isPlaying?: boolean;
+  trackTitle?: string;
+  trackArtist?: string;
+  trackId?: string;
+  positionMs?: number;
 }
 
 export interface ListeningSession {
@@ -183,6 +187,8 @@ export interface CadenceSettings {
   ambientEdgeLightingEnabled: boolean;
   ambientEdgeLightingIntensity: number; // 0.2..1.0
   connectRelayUrl: string;
+  connectDeviceName: string;
+  connectRoomCode: string;
   minimizeToTray: boolean;
   globalMediaKeys: boolean;
   taskbarControls: boolean;

@@ -483,21 +483,51 @@ export function SettingsView({
           description="Apply dimmed ambient wallpaper styling inside fullscreen Kinetic Stage mode"
           onChange={(v) => onUpdateSettings({ desktopWallpaperEnabled: v })}
         />
-        <div className="pt-3 space-y-1.5">
-          <label htmlFor="connect-relay-input" className="block text-xs font-medium text-white/75">
-            Cadence Connect Relay URL (Cross-Platform)
-          </label>
-          <input
-            id="connect-relay-input"
-            type="text"
-            value={settings.connectRelayUrl}
-            onChange={(e) => onUpdateSettings({ connectRelayUrl: e.target.value })}
-            placeholder="wss://cadence-connect.sidhparikh.workers.dev"
-            className="w-full px-3 py-2 rounded-lg bg-[#1B1B22] border border-white/12 text-xs font-mono text-white placeholder:text-white/40 focus:border-[#8C7AFF] focus:outline-none"
-          />
-          <p className="text-[11px] text-white/45">
-            Synced with Cadence macOS &amp; Android v1.0.0v14
-          </p>
+        <div className="pt-3 space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label htmlFor="connect-device-name-input" className="block text-xs font-medium text-white/75">
+                Device Name
+              </label>
+              <input
+                id="connect-device-name-input"
+                type="text"
+                value={settings.connectDeviceName}
+                onChange={(e) => onUpdateSettings({ connectDeviceName: e.target.value })}
+                placeholder="Cadence Windows PC"
+                className="w-full px-3 py-2 rounded-lg bg-[#1B1B22] border border-white/12 text-xs text-white placeholder:text-white/40 focus:border-[#8C7AFF] focus:outline-none"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="connect-room-code-input" className="block text-xs font-medium text-white/75">
+                Manual Room Code (Optional)
+              </label>
+              <input
+                id="connect-room-code-input"
+                type="text"
+                value={settings.connectRoomCode}
+                onChange={(e) => onUpdateSettings({ connectRoomCode: e.target.value })}
+                placeholder="Overrides Google room when set"
+                className="w-full px-3 py-2 rounded-lg bg-[#1B1B22] border border-white/12 text-xs text-white placeholder:text-white/40 focus:border-[#8C7AFF] focus:outline-none"
+              />
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor="connect-relay-input" className="block text-xs font-medium text-white/75">
+              Cadence Connect Relay URL (Cross-Platform)
+            </label>
+            <input
+              id="connect-relay-input"
+              type="text"
+              value={settings.connectRelayUrl}
+              onChange={(e) => onUpdateSettings({ connectRelayUrl: e.target.value })}
+              placeholder="wss://cadence-connect.sidhparikh.workers.dev"
+              className="w-full px-3 py-2 rounded-lg bg-[#1B1B22] border border-white/12 text-xs font-mono text-white placeholder:text-white/40 focus:border-[#8C7AFF] focus:outline-none"
+            />
+            <p className="text-[11px] text-white/45">
+              Live WebSocket relay compatible with Cadence macOS, iOS, and Android
+            </p>
+          </div>
         </div>
       </section>
 

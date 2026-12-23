@@ -49,6 +49,12 @@ import type {
   Track,
 } from './models/cadence';
 import {
+  CadenceConnectClient,
+  deriveConnectRoomKey,
+  type ConnectRemoteCommand,
+  type ConnectStatus,
+} from './network/cadenceConnectClient';
+import {
   createInitialNavState,
   DEFAULT_SETTINGS,
   findActiveSponsorSegment,
@@ -67,6 +73,7 @@ const STORAGE_PLAYLISTS_KEY = 'cadence_win_playlists_v2';
 const STORAGE_SESSIONS_KEY = 'cadence_win_sessions_v2';
 const STORAGE_TRACK_CACHE_KEY = 'cadence_win_track_cache_v2';
 const STORAGE_PLAYBACK_STATE_KEY = 'cadence_win_playback_state_v1';
+const STORAGE_RECENT_SEARCHES_KEY = 'cadence_win_recent_searches_v1';
 
 const EMPTY_SEARCH: LiveSearchResponse = {
   sections: [],
@@ -136,12 +143,9 @@ export default function App() {
   const [searchResults, setSearchResults] = useState<LiveSearchResponse>(EMPTY_SEARCH);
   const [searchLoading, setSearchLoading] = useState<boolean>(false);
   const [showSearchDropdown, setShowSearchDropdown] = useState(false);
-  const [recentSearches, setRecentSearches] = useState<string[]>([
-    'Blinding Lights',
-    'Daft Punk',
-    'Billie Eilish',
-    'Kendrick Lamar',
-  ]);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() =>
+    loadJson<string[]>(STORAGE_RECENT_SEARCHES_KEY, []),
+  );
 
   // Persistent local library, liked songs, playlists, sessions, settings
   const [knownTracks, setKnownTracks] = useState<Track[]>(() =>
@@ -205,32 +209,49 @@ export default function App() {
   const [isMaximized, setIsMaximized] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Cadence Connect devices
-  const [devices, setDevices] = useState<ConnectDevice[]>([
-    {
-      deviceId: 'win-desktop-local',
-      deviceName: 'Cadence for Windows (This PC)',
+  // Real Cadence Connect WebSocket client state (zero fake/placeholder devices)
+  const connectClientRef = useRef<CadenceConnectClient | null>(null);
+  const [connectStatus, setConnectStatus] = useState<ConnectStatus>('disconnected');
+  const [connectError, setConnectError] = useState<string | undefined>(undefined);
+  const [connectRoomKey, setConnectRoomKey] = useState<string>('');
+  const [remoteDevices, setRemoteDevices] = useState<ConnectDevice[]>([]);
+  const [activeTargetDeviceId, setActiveTargetDeviceId] = useState<string>('');
+
+  const selfDeviceId = connectClientRef.current?.deviceId ?? 'win-local';
+  const devices: ConnectDevice[] = useMemo(() => {
+    const validTarget =
+      activeTargetDeviceId && remoteDevices.some((d) => d.deviceId === activeTargetDeviceId)
+        ? activeTargetDeviceId
+        : selfDeviceId;
+    const localDevice: ConnectDevice = {
+      deviceId: selfDeviceId,
+      deviceName: settings.connectDeviceName.trim() || 'Cadence Windows PC',
       platform: 'windows',
       isCurrentDevice: true,
       isOnline: true,
-      isActiveTarget: true,
-    },
-    {
-      deviceId: 'macbook-studio',
-      deviceName: 'MacBook Pro — Studio',
-      platform: 'macos',
-      isCurrentDevice: false,
-      isOnline: true,
-      isActiveTarget: false,
-    },
-    {
-      deviceId: 'pixel-9-pro',
-      deviceName: 'Pixel 9 Pro',
-      platform: 'android',
-      isCurrentDevice: false,
-      isOnline: true,
-      isActiveTarget: false,
-    },
+      isActiveTarget: validTarget === selfDeviceId,
+      isPlaying,
+      trackTitle: queue[currentQueueIndex]?.title,
+      trackArtist: queue[currentQueueIndex]?.artist,
+      trackId: queue[currentQueueIndex]?.id,
+      positionMs,
+    };
+    return [
+      localDevice,
+      ...remoteDevices.map((d) => ({
+        ...d,
+        isActiveTarget: validTarget === d.deviceId,
+      })),
+    ];
+  }, [
+    activeTargetDeviceId,
+    remoteDevices,
+    selfDeviceId,
+    settings.connectDeviceName,
+    isPlaying,
+    queue,
+    currentQueueIndex,
+    positionMs,
   ]);
 
   const rawCurrentTrack = queue[currentQueueIndex] ?? null;
@@ -310,6 +331,14 @@ export default function App() {
   useEffect(() => {
     window.localStorage.setItem(STORAGE_TRACK_CACHE_KEY, JSON.stringify(knownTracks.slice(-120)));
   }, [knownTracks]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_RECENT_SEARCHES_KEY, JSON.stringify(recentSearches.slice(0, 12)));
+  }, [recentSearches]);
+
+  useEffect(() => {
+    engine.setVideoMode(showVideoPreview);
+  }, [engine, showVideoPreview]);
 
   // Persist last playing track, queue, position, and controls (throttled on position changes)
   const lastPlaybackSaveRef = useRef<number>(0);
@@ -553,56 +582,113 @@ export default function App() {
     };
   }, [rawCurrentTrack, lyricsByTrackId, sponsorByTrackId, rememberTracks]);
 
-  // BroadcastChannel multi-tab Cadence Connect sync (upstream v6: queue handoff + remote commands)
-  const broadcastRef = useRef<BroadcastChannel | null>(null);
+  // Real Cadence Connect WebSocket Relay Client (matches upstream macOS, iOS, and Android)
   const remoteCommandHandlersRef = useRef<{
+    play: () => void;
+    pause: () => void;
     togglePlay: () => void;
     next: () => void;
     previous: () => void;
-  }>({ togglePlay: () => {}, next: () => {}, previous: () => {} });
+    seek: (ms: number) => void;
+    applyHandoff: (payload: {
+      fromDeviceName: string;
+      queue: Track[];
+      queueIndex: number;
+      positionMs: number;
+      isPlaying: boolean;
+    }) => void;
+  }>({
+    play: () => {},
+    pause: () => {},
+    togglePlay: () => {},
+    next: () => {},
+    previous: () => {},
+    seek: () => {},
+    applyHandoff: () => {},
+  });
+
   useEffect(() => {
-    if (typeof BroadcastChannel === 'undefined') return;
-    const ch = new BroadcastChannel('cadence-connect-v1');
-    broadcastRef.current = ch;
-    ch.onmessage = (event) => {
-      const msg = event.data as {
-        type?: string;
-        deviceId?: string;
-        command?: 'toggle-play' | 'next' | 'previous';
-        queue?: Track[];
-        queueIndex?: number;
-        positionMs?: number;
-      };
-      if (msg.type === 'target-changed' && msg.deviceId) {
-        setDevices((prev) =>
-          prev.map((d) => ({ ...d, isActiveTarget: d.deviceId === msg.deviceId })),
-        );
-      } else if (msg.type === 'send-queue' && Array.isArray(msg.queue) && msg.queue.length > 0) {
-        const safeIdx = Math.max(0, Math.min(msg.queueIndex ?? 0, msg.queue.length - 1));
-        const target = msg.queue[safeIdx];
-        if (target) {
-          setQueue(msg.queue);
-          setCurrentQueueIndex(safeIdx);
-          setPositionMs(msg.positionMs ?? 0);
-          setDurationMs(target.durationMs);
-          engine.loadTrack(target, false, settings, (msg.positionMs ?? 0) / 1000);
-          showToast(`Received queue handoff: "${target.title}"`);
-        }
-      } else if (msg.type === 'remote-command' && msg.command) {
-        if (msg.command === 'toggle-play') {
+    const client = new CadenceConnectClient({
+      onStatusChange: (status, err) => {
+        setConnectStatus(status);
+        setConnectError(err);
+      },
+      onRoster: (nextRemote) => {
+        setRemoteDevices(nextRemote);
+      },
+      onHandoff: (handoff) => {
+        remoteCommandHandlersRef.current.applyHandoff(handoff);
+      },
+      onRemoteCommand: (_fromId, command: ConnectRemoteCommand, posMs) => {
+        if (command === 'play') remoteCommandHandlersRef.current.play();
+        else if (command === 'pause') remoteCommandHandlersRef.current.pause();
+        else if (command === 'toggle' || command === 'toggle_play') {
           remoteCommandHandlersRef.current.togglePlay();
-        } else if (msg.command === 'next') {
-          remoteCommandHandlersRef.current.next();
-        } else if (msg.command === 'previous') {
-          remoteCommandHandlersRef.current.previous();
+        } else if (command === 'next') remoteCommandHandlersRef.current.next();
+        else if (command === 'prev') remoteCommandHandlersRef.current.previous();
+        else if (command === 'seek' && typeof posMs === 'number') {
+          remoteCommandHandlersRef.current.seek(posMs);
         }
-      }
-    };
+      },
+    });
+    connectClientRef.current = client;
     return () => {
-      ch.close();
-      broadcastRef.current = null;
+      client.disconnect();
+      connectClientRef.current = null;
     };
-  }, [engine, settings, showToast]);
+  }, []);
+
+  // Resolve room key: manual Room Code overrides signed-in Google account key when explicitly set
+  useEffect(() => {
+    let cancelled = false;
+    const manualCode = settings.connectRoomCode.trim();
+    const authKey = authSession.connectAccountKey?.trim() || '';
+
+    if (manualCode) {
+      void deriveConnectRoomKey(manualCode).then((derived) => {
+        if (cancelled) return;
+        setConnectRoomKey(derived);
+        if (derived.length >= 8) {
+          connectClientRef.current?.connect({
+            relayUrl: settings.connectRelayUrl,
+            accountKey: derived,
+            deviceName: settings.connectDeviceName,
+          });
+        } else {
+          connectClientRef.current?.disconnect();
+        }
+      });
+    } else if (authKey.length >= 8) {
+      setConnectRoomKey(authKey);
+      connectClientRef.current?.connect({
+        relayUrl: settings.connectRelayUrl,
+        accountKey: authKey,
+        deviceName: settings.connectDeviceName,
+      });
+    } else {
+      setConnectRoomKey('');
+      connectClientRef.current?.disconnect();
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authSession.connectAccountKey,
+    settings.connectRoomCode,
+    settings.connectRelayUrl,
+    settings.connectDeviceName,
+  ]);
+
+  // Broadcast live playback state to paired devices on the Connect relay
+  useEffect(() => {
+    if (connectStatus !== 'connected') return;
+    connectClientRef.current?.sendStateUpdate({
+      isPlaying,
+      positionMs,
+      currentTrack: queue[currentQueueIndex] ?? null,
+    });
+  }, [connectStatus, isPlaying, positionMs, queue, currentQueueIndex]);
 
   const recordSession = useCallback(
     (track: Track) => {
@@ -715,20 +801,6 @@ export default function App() {
     startTrackAtIndex(queue, prevIdx, true);
   }, [currentTrack, positionMs, engine, currentQueueIndex, queue, startTrackAtIndex]);
 
-  // Wire YouTube IFrame Player state & resilience callbacks into React state
-  useEffect(() => {
-    remoteCommandHandlersRef.current = {
-      togglePlay: handleTogglePlay,
-      next: handleNext,
-      previous: handlePrevious,
-    };
-    engine.setCallbacks({
-      onPlaybackStateChange: (playing) => setIsPlaying(playing),
-      onTrackEnded: () => handleNext(),
-      onPlaybackError: (message) => showToast(message),
-    });
-  }, [engine, handleTogglePlay, handleNext, handlePrevious, showToast]);
-
   const handleSeek = useCallback(
     (ms: number) => {
       engine.seekTo(ms);
@@ -736,6 +808,53 @@ export default function App() {
     },
     [engine],
   );
+
+  // Wire audio engine & real Connect remote command/handoff callbacks into React state
+  useEffect(() => {
+    remoteCommandHandlersRef.current = {
+      play: () => {
+        if (!currentTrack) return;
+        engine.play(settings);
+        setIsPlaying(true);
+      },
+      pause: () => {
+        engine.pause();
+        setIsPlaying(false);
+      },
+      togglePlay: handleTogglePlay,
+      next: handleNext,
+      previous: handlePrevious,
+      seek: handleSeek,
+      applyHandoff: (handoff) => {
+        const safeIdx = Math.max(0, Math.min(handoff.queueIndex, handoff.queue.length - 1));
+        const target = handoff.queue[safeIdx];
+        if (!target) return;
+        rememberTracks(handoff.queue);
+        setQueue(handoff.queue);
+        setCurrentQueueIndex(safeIdx);
+        setPositionMs(handoff.positionMs);
+        setDurationMs(target.durationMs);
+        setIsPlaying(handoff.isPlaying);
+        engine.loadTrack(target, handoff.isPlaying, settings, handoff.positionMs / 1000);
+        showToast(`Received queue from ${handoff.fromDeviceName}: "${target.title}"`);
+      },
+    };
+    engine.setCallbacks({
+      onPlaybackStateChange: (playing) => setIsPlaying(playing),
+      onTrackEnded: () => handleNext(),
+      onPlaybackError: (message) => showToast(message),
+    });
+  }, [
+    engine,
+    currentTrack,
+    settings,
+    handleTogglePlay,
+    handleNext,
+    handlePrevious,
+    handleSeek,
+    rememberTracks,
+    showToast,
+  ]);
 
   const handleVolumeChange = useCallback(
     (v: number) => {
@@ -1001,13 +1120,10 @@ export default function App() {
 
   const handleSelectConnectDevice = useCallback(
     (deviceId: string) => {
-      setDevices((prev) =>
-        prev.map((d) => ({ ...d, isActiveTarget: d.deviceId === deviceId })),
-      );
+      setActiveTargetDeviceId(deviceId);
       const picked = devices.find((d) => d.deviceId === deviceId);
-      broadcastRef.current?.postMessage({ type: 'target-changed', deviceId });
       if (picked) {
-        showToast(`Cadence Connect switched output to ${picked.deviceName}`);
+        showToast(`Selected ${picked.deviceName}`);
       }
     },
     [devices, showToast],
@@ -1015,32 +1131,42 @@ export default function App() {
 
   const handleSendQueueToDevice = useCallback(
     (deviceId: string) => {
-      const picked = devices.find((d) => d.deviceId === deviceId);
+      const picked = remoteDevices.find((d) => d.deviceId === deviceId);
       const transferQueue = queue.filter((t) => !t.isLocal).slice(0, 50);
-      if (transferQueue.length === 0) return;
-      broadcastRef.current?.postMessage({
-        type: 'send-queue',
-        deviceId,
-        queue: transferQueue,
-        queueIndex: Math.min(currentQueueIndex, transferQueue.length - 1),
-        positionMs,
-      });
-      setDevices((prev) =>
-        prev.map((d) => ({ ...d, isActiveTarget: d.deviceId === deviceId })),
+      if (transferQueue.length === 0) {
+        showToast('Queue has no streamable YouTube Music tracks to hand off.');
+        return;
+      }
+      const currentId = queue[currentQueueIndex]?.id;
+      const safeIdx = Math.max(
+        0,
+        transferQueue.findIndex((t) => t.id === currentId),
       );
-      showToast(`Sent ${transferQueue.length}-track queue to ${picked?.deviceName || 'target device'}`);
+      const sent = connectClientRef.current?.sendHandoff(deviceId, {
+        queue: transferQueue,
+        queueIndex: safeIdx,
+        positionMs,
+        isPlaying,
+        queueSourceLabel: settings.connectDeviceName || 'Cadence for Windows',
+      });
+      if (sent) {
+        setActiveTargetDeviceId(deviceId);
+        showToast(`Sent ${transferQueue.length}-track queue to ${picked?.deviceName || 'device'}`);
+      } else {
+        showToast('Not connected to Cadence Connect relay. Unable to send queue.');
+      }
     },
-    [devices, queue, currentQueueIndex, positionMs, showToast],
+    [remoteDevices, queue, currentQueueIndex, positionMs, isPlaying, settings.connectDeviceName, showToast],
   );
 
   const handleSendRemoteCommand = useCallback(
-    (command: 'toggle-play' | 'next' | 'previous') => {
-      broadcastRef.current?.postMessage({ type: 'remote-command', command });
-      if (command === 'toggle-play') handleTogglePlay();
-      else if (command === 'next') handleNext();
-      else if (command === 'previous') handlePrevious();
+    (targetDeviceId: string, command: 'toggle_play' | 'next' | 'prev') => {
+      const sent = connectClientRef.current?.sendRemoteCommand(targetDeviceId, command);
+      if (!sent) {
+        showToast('Not connected to Cadence Connect relay.');
+      }
     },
-    [handleTogglePlay, handleNext, handlePrevious],
+    [showToast],
   );
 
   const handleCreatePlaylist = useCallback(
@@ -1379,11 +1505,29 @@ export default function App() {
       {showConnectModal && (
         <ConnectModal
           devices={devices}
+          status={connectStatus}
+          errorMessage={connectError}
           relayUrl={settings.connectRelayUrl}
+          roomFingerprint={connectRoomKey}
+          roomIdentityLabel={
+            settings.connectRoomCode.trim()
+              ? `Room Code "${settings.connectRoomCode.trim()}"`
+              : authSession.connectIdentityLabel || ''
+          }
+          roomCode={settings.connectRoomCode}
+          isSignedIn={authSession.isSignedIn}
           queueCount={queue.filter((t) => !t.isLocal).length}
+          activeTargetDeviceId={activeTargetDeviceId}
           onSelectDevice={handleSelectConnectDevice}
           onSendQueue={handleSendQueueToDevice}
           onSendRemoteCommand={handleSendRemoteCommand}
+          onApplyRoomCode={(code) =>
+            setSettings((prev) => ({ ...prev, connectRoomCode: code }))
+          }
+          onOpenSignIn={() => {
+            setShowConnectModal(false);
+            setShowSignInModal(true);
+          }}
           onClose={() => setShowConnectModal(false)}
         />
       )}

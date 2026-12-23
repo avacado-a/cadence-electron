@@ -12,14 +12,22 @@ import {
   getNextTrackIndex,
   navBack,
   navForward,
+  normalizeConnectRelayUrl,
+  normalizeConnectTrack,
   parseLrc,
   pushNavEntry,
   reorderQueue,
   sanitizeSavedPlaybackState,
   searchCatalog,
+  serializeConnectTrack,
   STAGE_SCENES,
 } from './cadenceLogic';
-import { computeSapisidHash, extractSapisid } from '../../server/ytmService';
+import {
+  computeConnectAccountKey,
+  computeSapisidHash,
+  extractSapisid,
+  isAllowedAudioProxyUrl,
+} from '../../server/ytmService';
 import { ALBUMS, ARTISTS, INITIAL_PLAYLISTS, INITIAL_SESSIONS, TRACKS } from '../data/catalog';
 
 test('formatMs formats timestamps with padded seconds and handles edge cases', () => {
@@ -180,4 +188,55 @@ test('sanitizeSavedPlaybackState validates restored queue, clamps bounds, and dr
 test('getNextStageScene cycles through all upstream Stage backdrops cleanly', () => {
   assert.equal(getNextStageScene(STAGE_SCENES[0]), STAGE_SCENES[1]);
   assert.equal(getNextStageScene(STAGE_SCENES[STAGE_SCENES.length - 1]), STAGE_SCENES[0]);
+});
+
+test('computeConnectAccountKey produces deterministic 32-char lowercase SHA-256 hex matching upstream', () => {
+  const keyA = computeConnectAccountKey('  User@Example.COM ');
+  const keyB = computeConnectAccountKey('user@example.com');
+  assert.equal(keyA, keyB);
+  assert.match(keyA, /^[a-f0-9]{32}$/);
+  assert.equal(computeConnectAccountKey('   '), '');
+});
+
+test('isAllowedAudioProxyUrl permits only HTTPS *.googlevideo.com streams', () => {
+  assert.equal(isAllowedAudioProxyUrl('https://rr1---sn-abc.googlevideo.com/videoplayback?id=1'), true);
+  assert.equal(isAllowedAudioProxyUrl('http://rr1---sn-abc.googlevideo.com/videoplayback?id=1'), false);
+  assert.equal(isAllowedAudioProxyUrl('https://googlevideo.com/videoplayback'), false);
+  assert.equal(isAllowedAudioProxyUrl('https://127.0.0.1:3000/api/health'), false);
+  assert.equal(isAllowedAudioProxyUrl('http://169.254.169.254/latest/meta-data/'), false);
+  assert.equal(isAllowedAudioProxyUrl('https://evil.example.com/audio.mp4'), false);
+  assert.equal(isAllowedAudioProxyUrl('not-a-url'), false);
+});
+
+test('normalizeConnectRelayUrl validates and upgrades relay schemes safely', () => {
+  assert.equal(
+    normalizeConnectRelayUrl('https://cadence-connect.sidhparikh.workers.dev/'),
+    'wss://cadence-connect.sidhparikh.workers.dev',
+  );
+  assert.equal(
+    normalizeConnectRelayUrl('http://localhost:8787'),
+    'ws://localhost:8787',
+  );
+  assert.equal(normalizeConnectRelayUrl('javascript:alert(1)'), null);
+  assert.equal(normalizeConnectRelayUrl('data:text/plain,hi'), null);
+});
+
+test('normalizeConnectTrack and serializeConnectTrack interoperate with Mac/iOS/Android schemas', () => {
+  const fromApple = normalizeConnectTrack({
+    id: 'fRyhqobl0sk',
+    title: 'All I Want for Christmas Is You',
+    artists: ['Mariah Carey', 'Guest'],
+    durationSeconds: 241,
+    thumbnailUrl: 'https://lh3.googleusercontent.com/example',
+  });
+  assert.ok(fromApple);
+  assert.equal(fromApple.artist, 'Mariah Carey, Guest');
+  assert.equal(fromApple.durationMs, 241_000);
+  assert.equal(fromApple.artworkUrl, 'https://lh3.googleusercontent.com/example');
+
+  const outgoing = serializeConnectTrack(fromApple);
+  assert.deepEqual(outgoing.artists, ['Mariah Carey', 'Guest']);
+  assert.equal(outgoing.durationSeconds, 241);
+  assert.equal(outgoing.thumbnailUrl, 'https://lh3.googleusercontent.com/example');
+  assert.equal(outgoing.isVideo, false);
 });

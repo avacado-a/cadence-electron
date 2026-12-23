@@ -144,6 +144,8 @@ export const DEFAULT_SETTINGS: CadenceSettings = {
   ambientEdgeLightingEnabled: false,
   ambientEdgeLightingIntensity: 0.85,
   connectRelayUrl: 'wss://cadence-connect.sidhparikh.workers.dev',
+  connectDeviceName: 'Cadence Windows PC',
+  connectRoomCode: '',
   minimizeToTray: true,
   globalMediaKeys: true,
   taskbarControls: true,
@@ -529,5 +531,128 @@ export function computeListeningStats(
     topTracks: Array.from(trackStatsMap.values()).sort((a, b) => b.playCount - a.playCount).slice(0, 6),
     hourlyDistribution,
     peakHour,
+  };
+}
+
+export const DEFAULT_CONNECT_RELAY_URL = 'wss://cadence-connect.sidhparikh.workers.dev';
+
+/**
+ * Validates and normalizes a Cadence Connect relay URL into ws:// or wss://.
+ * Blocks unsupported schemes (javascript:, file:, data:, etc.).
+ */
+export function normalizeConnectRelayUrl(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return DEFAULT_CONNECT_RELAY_URL;
+  let candidate = trimmed;
+  if (/^https:\/\//i.test(candidate)) {
+    candidate = `wss://${candidate.slice(8)}`;
+  } else if (/^http:\/\//i.test(candidate)) {
+    candidate = `ws://${candidate.slice(7)}`;
+  } else if (!/^wss?:\/\//i.test(candidate)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'wss:' && parsed.protocol !== 'ws:') return null;
+    if (!parsed.hostname) return null;
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Converts an incoming cross-platform Cadence Connect track (macOS, iOS, Android, or Windows)
+ * into the Windows Track shape.
+ */
+export function normalizeConnectTrack(raw: unknown): Track | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+  if (!id || !title) return null;
+
+  let artist = '';
+  if (typeof obj.artist === 'string' && obj.artist.trim()) {
+    artist = obj.artist.trim();
+  } else if (Array.isArray(obj.artists) && obj.artists.length > 0) {
+    artist = obj.artists
+      .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+      .join(', ');
+  }
+  if (!artist) artist = 'YouTube Music';
+
+  const durationMs =
+    typeof obj.durationMs === 'number' && Number.isFinite(obj.durationMs) && obj.durationMs > 0
+      ? Math.floor(obj.durationMs)
+      : typeof obj.durationSeconds === 'number' &&
+          Number.isFinite(obj.durationSeconds) &&
+          obj.durationSeconds > 0
+        ? Math.floor(obj.durationSeconds * 1000)
+        : 210_000;
+
+  const artworkUrl =
+    typeof obj.artworkUrl === 'string' && obj.artworkUrl.trim()
+      ? obj.artworkUrl.trim()
+      : typeof obj.thumbnailUrl === 'string' && obj.thumbnailUrl.trim()
+        ? obj.thumbnailUrl.trim()
+        : `https://i.ytimg.com/vi/${encodeURIComponent(id)}/hqdefault.jpg`;
+
+  const accentColor =
+    typeof obj.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(obj.accentColor)
+      ? obj.accentColor
+      : '#8C7AFF';
+  const secondaryAccent =
+    typeof obj.secondaryAccent === 'string' && /^#[0-9a-fA-F]{6}$/.test(obj.secondaryAccent)
+      ? obj.secondaryAccent
+      : '#87EDFF';
+
+  return {
+    id,
+    title,
+    artist,
+    artistId: typeof obj.artistId === 'string' && obj.artistId ? obj.artistId : `ytm-artist-${id}`,
+    album: typeof obj.album === 'string' && obj.album ? obj.album : 'Single',
+    albumId: typeof obj.albumId === 'string' ? obj.albumId : '',
+    durationMs,
+    artworkUrl,
+    accentColor,
+    secondaryAccent,
+    moods: Array.isArray(obj.moods) ? (obj.moods as MoodCategory[]) : ['All'],
+    year: typeof obj.year === 'number' && Number.isFinite(obj.year) ? obj.year : 2026,
+    bitrateKbps: typeof obj.bitrateKbps === 'number' ? obj.bitrateKbps : 256,
+    codec: obj.codec === 'AAC' || obj.codec === 'FLAC' || obj.codec === 'MP3' ? obj.codec : 'Opus',
+    lyrics: [],
+    playsCount: typeof obj.playsCount === 'number' ? obj.playsCount : 0,
+  };
+}
+
+/**
+ * Serializes a Windows Track with BOTH Windows and upstream Apple/Android fields
+ * so Mac, iOS, and Android Cadence clients decode handoffs seamlessly.
+ */
+export function serializeConnectTrack(track: Track): Record<string, unknown> {
+  return {
+    id: track.id,
+    title: track.title,
+    artist: track.artist,
+    artists: track.artist
+      .split(/,\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+    artistId: track.artistId,
+    album: track.album,
+    albumId: track.albumId,
+    durationMs: track.durationMs,
+    durationSeconds: Math.max(0, Math.round(track.durationMs / 1000)),
+    artworkUrl: track.artworkUrl,
+    thumbnailUrl: track.artworkUrl,
+    accentColor: track.accentColor,
+    secondaryAccent: track.secondaryAccent,
+    isVideo: false,
+    likeStatus: 'INDIFFERENT',
+    year: track.year,
+    bitrateKbps: track.bitrateKbps,
+    codec: track.codec,
   };
 }
